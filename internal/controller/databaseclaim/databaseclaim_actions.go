@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -98,18 +99,8 @@ func (m *Controller) provisionAction(ctx context.Context, rr *odhtypes.Reconcili
 	}
 
 	if dbcontroller.EffectiveAuthMethod(obj) == infraApi.DatabaseClaimAuthClientCertificate {
-		// Remove this Internal-only gate when RHAI-138520 wires client-CA
-		// issuance and PostgreSQL certificate logins. Until then, refuse
-		// before opening Postgres so we never request a Certificate or
-		// publish verify-full credentials the server would reject.
-		if provider.Spec.Type == infraApi.ProviderTypeInternal {
-			return m.stopClientCertificate(rr, claimerrors.ClientCertificateNotSupported{
-				Provider: provider.Name,
-				Detail:   "Internal PostgreSQL does not accept certificate logins yet",
-			})
-		}
-		if err := dbcontroller.RequireCertManagerForClientCertificates(ctx, rr.Client); err != nil {
-			return m.stopClientCertificate(rr, err)
+		if err := m.requireClientCertificateProvider(ctx, rr, obj, provider); err != nil {
+			return err
 		}
 	}
 
@@ -175,6 +166,9 @@ func (m *Controller) provisionAction(ctx context.Context, rr *odhtypes.Reconcili
 		// Out-of-band install in the target DB; requeue like DatabaseNotFound.
 		return odherrors.NewStopErrorW(missingExt).WithRequeueAfter(m.retryInterval())
 	}
+	if _, missingIssuer := errors.AsType[claimerrors.IssuerNotFound](err); missingIssuer && provider.Spec.Type == infraApi.ProviderTypeInternal {
+		return m.keepPublishedClientCertificate(ctx, rr, obj, provider, err.Error())
+	}
 	if certErr := m.finishClientCertificateProvision(rr, obj, provider, err); certErr != nil {
 		return certErr
 	}
@@ -204,6 +198,118 @@ func (m *Controller) provisionAction(ctx context.Context, rr *odhtypes.Reconcili
 	markTLS(rr, pgClient.Config())
 
 	return nil
+}
+
+func (m *Controller) requireClientCertificateProvider(
+	ctx context.Context, rr *odhtypes.ReconciliationRequest, claim *infraApi.DatabaseClaim, provider *infraApi.DatabaseProvider,
+) error {
+	internal := provider.Spec.Type == infraApi.ProviderTypeInternal
+	if internal {
+		if _, err := dbcontroller.ResolveClientCertificateIssuer(provider, dbcontroller.OperatorNamespace(m.cfg)); err != nil {
+			return m.stopClientCertificate(rr, err)
+		}
+		if reason, message := providerConditionBlocker(provider, dbcontroller.ConditionClientAuthReady,
+			fmt.Sprintf("Waiting for DatabaseProvider %q to configure PostgreSQL certificate logins", provider.Name)); message != "" {
+			if reason == dbcontroller.ReasonClientCertificatePostgresVersionUnknown {
+				return m.keepPublishedClientCertificate(ctx, rr, claim, provider, message)
+			}
+			if reason != dbcontroller.ReasonClientCertificatePostgresVersionUnsupported {
+				reason = dbcontroller.ReasonClientAuthNotReady
+			}
+			return m.stopClientCertificateOutcome(rr, errors.New(message), reason, false, false)
+		}
+		if _, message := providerConditionBlocker(provider, dbcontroller.ConditionClientCertificateIssuanceReady,
+			fmt.Sprintf("Waiting for DatabaseProvider %q to issue client certificates", provider.Name)); message != "" {
+			return m.keepPublishedClientCertificate(ctx, rr, claim, provider, message)
+		}
+	}
+	if err := dbcontroller.RequireCertManagerForClientCertificates(ctx, rr.Client); err != nil {
+		if internal {
+			return m.keepPublishedClientCertificate(ctx, rr, claim, provider, err.Error())
+		}
+		return m.stopClientCertificate(rr, err)
+	}
+	return nil
+}
+
+func providerConditionBlocker(provider *infraApi.DatabaseProvider, conditionType, pendingMessage string) (reason, message string) {
+	condition := conditions.FindStatusCondition(provider, conditionType)
+	if condition == nil || condition.ObservedGeneration != provider.Generation {
+		return "", pendingMessage
+	}
+	if condition.Status == metav1.ConditionTrue {
+		return "", ""
+	}
+	if condition.Message != "" {
+		return condition.Reason, condition.Message
+	}
+	return condition.Reason, pendingMessage
+}
+
+func (m *Controller) keepPublishedClientCertificate(
+	ctx context.Context, rr *odhtypes.ReconciliationRequest, claim *infraApi.DatabaseClaim, provider *infraApi.DatabaseProvider, blocker string,
+) error {
+	cfg, err := m.refreshPublishedClientCertificateTrust(ctx, rr.Client, claim, provider)
+	if err != nil {
+		err = fmt.Errorf("%s. Checking published credentials: %w", blocker, err)
+		return m.stopClientCertificateOutcome(rr, err, dbcontroller.ReasonClientCertificateIssuanceNotReady, false, false)
+	}
+	markTLS(rr, cfg)
+	dbcontroller.MarkClaimProvisioned(rr, metav1.ConditionTrue,
+		conditions.WithReason(dbcontroller.ReasonUserProvisioned),
+		conditions.WithMessage("Published client credentials still connect while issuance is blocked"))
+	return odherrors.NewRequeueAfterError(m.retryInterval())
+}
+
+func (m *Controller) refreshPublishedClientCertificateTrust(
+	ctx context.Context, cli client.Client, claim *infraApi.DatabaseClaim, provider *infraApi.DatabaseProvider,
+) (postgres.Config, error) {
+	key := client.ObjectKey{Namespace: claim.Namespace, Name: dbcontroller.SecretNameForDatabaseClaim(claim)}
+	if claim.Status.Connection.SecretRef.Name != key.Name {
+		return postgres.Config{}, claimerrors.CertificateNotReady{}
+	}
+	secret := &corev1.Secret{}
+	if err := cli.Get(ctx, key, secret); err != nil {
+		return postgres.Config{}, fmt.Errorf("reading published credentials Secret: %w", err)
+	}
+	role := dbcontroller.RoleNameForDatabaseClaim(claim)
+	if err := dbcontroller.RejectForeignCredentialsSecret(secret, claim.UID, role); err != nil {
+		return postgres.Config{}, err
+	}
+	caPEM, err := dbcontroller.InternalClientCAPEM(ctx, cli, provider, dbcontroller.OperatorNamespace(m.cfg))
+	if err != nil {
+		return postgres.Config{}, err
+	}
+	if !clientCertificateSecretUsable(secret, claim.UID, role, caPEM) {
+		return postgres.Config{}, claimerrors.CertificateInvalid{Detail: "published credentials are unusable"}
+	}
+	cfg, err := dbcontroller.LoadProviderConfig(ctx, cli, provider, dbcontroller.OperatorNamespace(m.cfg))
+	if err != nil {
+		return postgres.Config{}, fmt.Errorf("loading provider connection: %w", err)
+	}
+	database := dbcontroller.ResolveDatabase(claim.Spec.Database, cfg)
+	if claim.Status.Connection.Database != database ||
+		string(secret.Data[postgres.SecretKeyHost]) != cfg.Host || string(secret.Data[postgres.SecretKeyPort]) != strconv.Itoa(cfg.Port) ||
+		string(secret.Data[postgres.SecretKeyDatabase]) != database || string(secret.Data[postgres.SecretKeyUser]) != role ||
+		string(secret.Data[postgres.SecretKeySSLMode]) != postgres.SSLModeVerifyFull {
+		return postgres.Config{}, claimerrors.CertificateInvalid{Detail: "published connection fields differ from the bound claim"}
+	}
+	cfg.SSLMode = postgres.SSLModeVerifyFull
+	if err := dbcontroller.RequireClientCertificateServerTrust(provider.Name, cfg); err != nil {
+		return postgres.Config{}, err
+	}
+	provisioner := DatabaseProvisioner{Provider: provider, ProviderConfig: m.cfg.WithPostgresTracing(cfg), ClientFactory: m.PostgresClientFactory}
+	if err := provisioner.verifyClientCertificateLogin(ctx, role, database, secret.Data[postgres.SecretKeyTLSCert], secret.Data[postgres.SecretKeyTLSKey]); err != nil {
+		return postgres.Config{}, err
+	}
+	if string(secret.Data[postgres.SecretKeyCA]) != cfg.SSLRootCert {
+		patch := client.MergeFromWithOptions(secret.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		secret.Data[postgres.SecretKeyCA] = []byte(cfg.SSLRootCert)
+		if err := cli.Patch(ctx, secret, patch); err != nil {
+			return postgres.Config{}, fmt.Errorf("refreshing published server trust: %w", err)
+		}
+	}
+	return cfg, nil
 }
 
 func markTLS(rr *odhtypes.ReconciliationRequest, cfg postgres.Config) {
@@ -250,7 +356,7 @@ func (m *Controller) cleanupAction(ctx context.Context, rr *odhtypes.Reconciliat
 	// Owns(Secret) is deferred, so deploy may not rely on GC alone. Always
 	// delete the credentials Secret once Postgres cleanup is done or skipped.
 	if obj.Status.Provider == "" {
-		return m.finishClaimCleanup(ctx, rr.Client, obj, nil)
+		return m.finishClaimCleanup(ctx, rr.Client, obj)
 	}
 	provider, err := dbcontroller.ResolveForCurrent(
 		ctx,
@@ -260,7 +366,7 @@ func (m *Controller) cleanupAction(ctx context.Context, rr *odhtypes.Reconciliat
 	)
 	if err != nil {
 		if _, ok := errors.AsType[dbcontroller.ErrNotFound](err); ok {
-			return m.finishClaimCleanup(ctx, rr.Client, obj, nil)
+			return m.finishClaimCleanup(ctx, rr.Client, obj)
 		}
 		return err
 	}
@@ -314,7 +420,7 @@ func (m *Controller) cleanupAction(ctx context.Context, rr *odhtypes.Reconciliat
 
 	// Skip SchemaClaim listing when we would not drop anyway (e.g. Retain).
 	if !dbcontroller.ShouldDropClaimDatabase(obj, providerCfg.DBName, others, nil) {
-		return m.finishClaimCleanup(ctx, rr.Client, obj, provider)
+		return m.finishClaimCleanup(ctx, rr.Client, obj)
 	}
 	schemaClaims, err := dbcontroller.ListSchemaClaims(ctx, rr.Client)
 	if err != nil {
@@ -323,12 +429,12 @@ func (m *Controller) cleanupAction(ctx context.Context, rr *odhtypes.Reconciliat
 		}
 		// SchemaClaim CRD/API absent: nothing to protect.
 	} else if !dbcontroller.ShouldDropClaimDatabase(obj, providerCfg.DBName, others, schemaClaims) {
-		return m.finishClaimCleanup(ctx, rr.Client, obj, provider)
+		return m.finishClaimCleanup(ctx, rr.Client, obj)
 	}
 	if err := postgres.DropDatabase(ctx, pgClient, database); err != nil {
 		return fmt.Errorf("dropping database %q: %w", database, err)
 	}
-	return m.finishClaimCleanup(ctx, rr.Client, obj, provider)
+	return m.finishClaimCleanup(ctx, rr.Client, obj)
 }
 
 func (m *Controller) finishClientCertificateProvision(
@@ -430,6 +536,9 @@ func clientCertificateOutcome(err error) (reason string, apply, terminal bool) {
 	if _, ok := errors.AsType[claimerrors.CertificateInvalid](err); ok {
 		return dbcontroller.ReasonCertificateInvalid, true, false
 	}
+	if _, ok := errors.AsType[claimerrors.ClientCertificateLoginFailed](err); ok {
+		return dbcontroller.ReasonClientCertificateLoginFailed, true, false
+	}
 	if _, ok := errors.AsType[claimerrors.CertManagerUnavailable](err); ok {
 		return dbcontroller.ReasonCertManagerUnavailable, false, false
 	}
@@ -440,9 +549,8 @@ func (m *Controller) finishClaimCleanup(
 	ctx context.Context,
 	cli client.Client,
 	claim *infraApi.DatabaseClaim,
-	provider *infraApi.DatabaseProvider,
 ) error {
-	if err := deleteClientCertificate(ctx, cli, claim, provider, dbcontroller.OperatorNamespace(m.cfg)); err != nil {
+	if err := deleteClientCertificate(ctx, cli, claim, dbcontroller.OperatorNamespace(m.cfg)); err != nil {
 		return err
 	}
 	return deleteClaimCredentialsSecret(ctx, cli, claim)
@@ -452,19 +560,10 @@ func deleteClientCertificate(
 	ctx context.Context,
 	cli client.Client,
 	claim *infraApi.DatabaseClaim,
-	provider *infraApi.DatabaseProvider,
-	operatorNamespace string,
+	ns string,
 ) error {
 	if dbcontroller.EffectiveAuthMethod(claim) != infraApi.DatabaseClaimAuthClientCertificate {
 		return nil
-	}
-	// Issuance location does not depend on the current clientAuth/TLS opt-in.
-	// Internal Certificates live in InternalNamespace; External in the operator
-	// namespace. Resolve would fail after clientAuth is removed and leak the
-	// Certificate in the provider namespace.
-	ns := operatorNamespace
-	if provider != nil && provider.Spec.Type == infraApi.ProviderTypeInternal {
-		ns = dbcontroller.InternalNamespace(provider, operatorNamespace)
 	}
 	if ns == "" || claim.UID == "" {
 		return nil

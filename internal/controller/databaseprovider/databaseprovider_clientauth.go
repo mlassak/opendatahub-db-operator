@@ -1,0 +1,325 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package databaseprovider
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
+	"time"
+
+	fwapi "github.com/opendatahub-io/odh-platform-utilities/framework/api"
+	"github.com/opendatahub-io/odh-platform-utilities/framework/controller/conditions"
+	odhtypes "github.com/opendatahub-io/odh-platform-utilities/framework/controller/types"
+	infraApi "github.com/opendatahub-io/opendatahub-db-operator/api/infrastructure/v1alpha1"
+	dbcontroller "github.com/opendatahub-io/opendatahub-db-operator/pkg/controller"
+	"github.com/opendatahub-io/opendatahub-db-operator/pkg/controller/claimerrors"
+	"github.com/opendatahub-io/opendatahub-db-operator/pkg/postgres"
+	pginstance "github.com/opendatahub-io/opendatahub-db-operator/pkg/postgres/instance"
+	"github.com/opendatahub-io/opendatahub-db-operator/pkg/resources/gvk"
+	"github.com/opendatahub-io/opendatahub-db-operator/pkg/resources/labels"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+)
+
+const (
+	clientAuthStateKey       = "databaseprovider.clientAuth"
+	clientAuthVersionPending = "Waiting to verify the PostgreSQL server version"
+)
+
+type internalClientAuthState struct {
+	config   pginstance.ClientAuth
+	blocker  string
+	caExpiry time.Time
+}
+
+func (m *Controller) reconcileInternalClientAuth(ctx context.Context, rr *odhtypes.ReconciliationRequest, provider *infraApi.DatabaseProvider) (internalClientAuthState, error) {
+	state := internalClientAuthState{}
+	if !internalTLSEnabled(provider) {
+		state.blocker = "Enable spec.internal.tls to configure PostgreSQL client authentication"
+		return state, nil
+	}
+
+	namespace := dbcontroller.OperatorNamespace(m.cfg)
+	applied, trustEstablished, err := loadAppliedClientAuth(ctx, rr.Client, provider, namespace)
+	if err != nil {
+		return state, err
+	}
+	state.config = applied
+
+	issuerName := dbcontroller.InternalClientCAIssuerName(provider.Name)
+	secretKey := client.ObjectKey{Namespace: namespace, Name: issuerName + "-key"}
+	issuerKey := client.ObjectKey{Namespace: namespace, Name: issuerName}
+	issuer := &unstructured.Unstructured{}
+	issuer.SetGroupVersionKind(gvk.CertManagerIssuer)
+	err = rr.Client.Get(ctx, issuerKey, issuer)
+	if client.IgnoreNotFound(err) != nil {
+		return state, fmt.Errorf("reading Internal client CA Issuer: %w", err)
+	}
+	// The Issuer or applied trust identifies an established CA. Replacing a lost key would
+	// switch PostgreSQL's trust before cert-manager has reissued existing leaves.
+	ca, err := ensureInternalClientCA(ctx, rr.Client, secretKey, provider, trustEstablished || issuer.GetResourceVersion() != "")
+	if apierrors.IsNotFound(err) {
+		state.blocker = fmt.Sprintf("Restore the Internal client CA signing Secret %s", secretKey)
+		return state, nil
+	}
+	if err != nil {
+		return state, err
+	}
+	if !metav1.IsControlledBy(ca, provider) {
+		state.blocker = fmt.Sprintf("Internal client CA signing Secret %s is not owned by this provider", secretKey)
+		return state, nil
+	}
+	state.caExpiry, err = validateInternalClientCA(ca, time.Now())
+	if err != nil {
+		state.blocker = fmt.Sprintf("Internal client CA signing Secret %s: %s", secretKey, err)
+		return state, nil
+	}
+
+	config, clientAuth := pginstance.ClientAuthConfig(dbcontroller.InternalNamespace(provider, namespace),
+		dbcontroller.InternalClientAuthConfigMapName(provider.Name), ca.Data[corev1.TLSCertKey])
+	desiredIssuer := desiredClientCAIssuer(issuerKey, secretKey.Name)
+	if err := controllerutil.SetControllerReference(provider, desiredIssuer, rr.Client.Scheme()); err != nil {
+		return state, fmt.Errorf("setting Internal client CA Issuer owner: %w", err)
+	}
+	if err := rr.AddResources(desiredIssuer, config); err != nil {
+		return state, fmt.Errorf("adding Internal client authentication resources: %w", err)
+	}
+	state.config = clientAuth
+	if !clientCAIssuerReady(issuer, secretKey.Name, provider) {
+		state.blocker = fmt.Sprintf("Waiting for cert-manager Issuer %s to be Ready", issuerKey)
+	}
+	return state, nil
+}
+
+func loadAppliedClientAuth(ctx context.Context, reader client.Reader, provider *infraApi.DatabaseProvider, operatorNamespace string) (pginstance.ClientAuth, bool, error) {
+	applied, err := dbcontroller.LoadInternalClientAuthConfig(ctx, reader, provider, operatorNamespace)
+	if err != nil {
+		return pginstance.ClientAuth{}, false, fmt.Errorf("reading applied Internal client authentication config: %w", err)
+	}
+	if applied != nil && x509.NewCertPool().AppendCertsFromPEM([]byte(applied.Data[postgres.SecretKeyCA])) {
+		return pginstance.ClientAuthFromConfigMap(applied), true, nil
+	}
+	return pginstance.ClientAuth{}, applied != nil, nil
+}
+
+func ensureInternalClientCA(ctx context.Context, cli client.Client, key client.ObjectKey, provider *infraApi.DatabaseProvider, trustEstablished bool) (*corev1.Secret, error) {
+	ca := &corev1.Secret{}
+	err := cli.Get(ctx, key, ca)
+	if !apierrors.IsNotFound(err) || trustEstablished {
+		return ca, err
+	}
+
+	ca, err = newInternalClientCA(key, time.Now())
+	if err != nil {
+		return nil, fmt.Errorf("generating Internal client CA: %w", err)
+	}
+	if err := controllerutil.SetControllerReference(provider, ca, cli.Scheme()); err != nil {
+		return nil, fmt.Errorf("setting Internal client CA owner: %w", err)
+	}
+	if err := cli.Create(ctx, ca); apierrors.IsAlreadyExists(err) {
+		return ca, cli.Get(ctx, key, ca)
+	} else if err != nil {
+		return nil, fmt.Errorf("creating Internal client CA signing Secret: %w", err)
+	}
+	return ca, nil
+}
+
+func newInternalClientCA(key client.ObjectKey, now time.Time) (*corev1.Secret, error) {
+	signingKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return nil, err
+	}
+	// Keep the signing root stable across reconcile, restart, and leaf renewal.
+	root := &x509.Certificate{
+		SerialNumber:          serial.Add(serial, big.NewInt(1)),
+		Subject:               pkix.Name{CommonName: key.Name},
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              now.AddDate(10, 0, 0),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		MaxPathLenZero:        true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	certificate, err := x509.CreateCertificate(rand.Reader, root, root, &signingKey.PublicKey, signingKey)
+	if err != nil {
+		return nil, err
+	}
+	privateKey, err := x509.MarshalPKCS8PrivateKey(signingKey)
+	if err != nil {
+		return nil, err
+	}
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: key.Namespace,
+			Name:      key.Name,
+			Labels:    map[string]string{labels.ManagedBy: labels.ManagedByValue},
+		},
+		Type: corev1.SecretTypeTLS,
+		Data: map[string][]byte{
+			corev1.TLSCertKey:       pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate}),
+			corev1.TLSPrivateKeyKey: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privateKey}),
+		},
+	}, nil
+}
+
+func validateInternalClientCA(secret *corev1.Secret, now time.Time) (time.Time, error) {
+	pair, err := tls.X509KeyPair(secret.Data[corev1.TLSCertKey], secret.Data[corev1.TLSPrivateKeyKey])
+	if err != nil || len(pair.Certificate) != 1 {
+		return time.Time{}, errors.New("expected a single CA certificate and matching private key")
+	}
+	root, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil || !root.IsCA || root.KeyUsage&x509.KeyUsageCertSign == 0 || root.CheckSignatureFrom(root) != nil {
+		return time.Time{}, errors.New("expected a self-signed CA certificate with signing usage")
+	}
+	if now.Before(root.NotBefore) || !now.Before(root.NotAfter) {
+		return time.Time{}, errors.New("CA certificate is outside its validity period")
+	}
+	return root.NotAfter, nil
+}
+
+func desiredClientCAIssuer(key client.ObjectKey, secretName string) *unstructured.Unstructured {
+	issuer := &unstructured.Unstructured{Object: map[string]any{
+		"spec": map[string]any{"ca": map[string]any{"secretName": secretName}},
+	}}
+	issuer.SetGroupVersionKind(gvk.CertManagerIssuer)
+	issuer.SetNamespace(key.Namespace)
+	issuer.SetName(key.Name)
+	return issuer
+}
+
+func clientCAIssuerReady(issuer *unstructured.Unstructured, secretName string, provider *infraApi.DatabaseProvider) bool {
+	configuredSecret, _, _ := unstructured.NestedString(issuer.Object, "spec", "ca", "secretName")
+	if configuredSecret != secretName || !metav1.IsControlledBy(issuer, provider) {
+		return false
+	}
+	values, _, _ := unstructured.NestedSlice(issuer.Object, "status", "conditions")
+	for _, value := range values {
+		if cond, ok := value.(map[string]any); ok && cond["type"] == "Ready" && cond["status"] == "True" {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Controller) internalClientAuthReadinessAction(ctx context.Context, rr *odhtypes.ReconciliationRequest) error {
+	provider := rr.Instance.(*infraApi.DatabaseProvider)
+	if provider.Spec.Internal == nil || provider.Spec.Internal.ClientAuth == nil {
+		rr.Conditions.ClearCondition(dbcontroller.ConditionClientAuthReady)
+		rr.Conditions.ClearCondition(dbcontroller.ConditionClientCertificateIssuanceReady)
+		return nil
+	}
+	version, versionKnown := rr.Extensions[internalServerVersionKey].(postgres.Version)
+	if versionKnown && version.Major < postgres.ClientCertificateGroupMinMajor {
+		unsupported := claimerrors.ClientCertificatePostgresVersionUnsupported{
+			Version: version.String(), Minimum: postgres.ClientCertificateGroupMinMajor,
+		}
+		for _, conditionType := range []fwapi.ConditionType{
+			dbcontroller.ConditionClientAuthReady,
+			dbcontroller.ConditionClientCertificateIssuanceReady,
+		} {
+			rr.Conditions.MarkFalse(conditionType,
+				conditions.WithObservedGeneration(provider.Generation),
+				conditions.WithReason(dbcontroller.ReasonClientCertificatePostgresVersionUnsupported),
+				conditions.WithMessage(unsupported.Error()))
+		}
+		return nil
+	}
+	state, configured := rr.Extensions[clientAuthStateKey].(internalClientAuthState)
+	switch {
+	case !configured:
+		// Without cert-manager's API, only the already deployed configuration backs logins.
+		applied, _, err := loadAppliedClientAuth(ctx, rr.Client, provider, dbcontroller.OperatorNamespace(m.cfg))
+		if err != nil {
+			return err
+		}
+		state.config = applied
+	case state.blocker != "":
+		markClientCertificateIssuancePending(rr, state.blocker)
+	case !versionKnown:
+		markClientCertificateIssuancePending(rr, clientAuthVersionPending)
+	default:
+		rr.Conditions.MarkTrue(dbcontroller.ConditionClientCertificateIssuanceReady,
+			conditions.WithObservedGeneration(provider.Generation),
+			conditions.WithReason("ClientCertificateIssuerReady"),
+			conditions.WithMessagef("The client CA Issuer is ready. The client CA expires on %s", state.caExpiry.Format(time.DateOnly)))
+	}
+	if state.config.ConfigHash == "" {
+		markClientAuthPending(rr, "PostgreSQL client logins require usable public client CA trust")
+		return nil
+	}
+	sts := &appsv1.StatefulSet{}
+	key := client.ObjectKey{Namespace: dbcontroller.InternalNamespace(provider, m.cfg.OperatorNamespace), Name: dbcontroller.InternalServiceName(provider.Name)}
+	if err := rr.Client.Get(ctx, key, sts); client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("reading StatefulSet for Internal client authentication: %w", err)
+	}
+	if !clientAuthRolloutReady(sts, state.config.ConfigHash) || !dbcontroller.ProviderReachable(provider.GetConditions()) {
+		markClientAuthPending(rr, "Waiting for PostgreSQL to run the current client CA and login rules")
+		return nil
+	}
+	if !versionKnown {
+		rr.Conditions.MarkUnknown(dbcontroller.ConditionClientAuthReady,
+			conditions.WithObservedGeneration(provider.Generation),
+			conditions.WithReason(dbcontroller.ReasonClientCertificatePostgresVersionUnknown),
+			conditions.WithMessage(clientAuthVersionPending))
+		return nil
+	}
+	rr.Conditions.MarkTrue(dbcontroller.ConditionClientAuthReady,
+		conditions.WithObservedGeneration(provider.Generation),
+		conditions.WithReason("ClientAuthConfigured"),
+		conditions.WithMessage("PostgreSQL is ready for client certificate logins"))
+	return nil
+}
+
+func clientAuthRolloutReady(sts *appsv1.StatefulSet, configHash string) bool {
+	return configHash != "" && sts.Spec.Template.Annotations[pginstance.ClientAuthConfigHashAnnotation] == configHash &&
+		sts.Status.ObservedGeneration >= sts.Generation && sts.Status.UpdateRevision != "" &&
+		sts.Status.CurrentRevision == sts.Status.UpdateRevision &&
+		sts.Status.UpdatedReplicas == pginstance.InternalPostgresReplicaCount &&
+		sts.Status.ReadyReplicas == pginstance.InternalPostgresReplicaCount
+}
+
+func markClientAuthPending(rr *odhtypes.ReconciliationRequest, message string) {
+	rr.Conditions.MarkFalse(dbcontroller.ConditionClientAuthReady,
+		conditions.WithObservedGeneration(rr.Instance.GetGeneration()),
+		conditions.WithReason(dbcontroller.ReasonClientAuthNotReady),
+		conditions.WithMessage(message))
+}
+
+func markClientCertificateIssuancePending(rr *odhtypes.ReconciliationRequest, message string) {
+	rr.Conditions.MarkFalse(dbcontroller.ConditionClientCertificateIssuanceReady,
+		conditions.WithObservedGeneration(rr.Instance.GetGeneration()),
+		conditions.WithReason(dbcontroller.ReasonClientCertificateIssuanceNotReady),
+		conditions.WithMessage(message))
+}

@@ -27,6 +27,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -99,7 +100,7 @@ func resolveInternalClientCertificateIssuer(
 	}
 
 	return ClientCertificateIssuer{
-		Namespace: InternalNamespace(provider, operatorNamespace),
+		Namespace: operatorNamespace,
 		IssuerRef: normalizeIssuerRef(infraApi.CertManagerIssuerRef{
 			Name: InternalClientCAIssuerName(provider.Name),
 		}),
@@ -347,6 +348,43 @@ func DesiredClientCertificate(
 
 func clientCertificateURI(uid types.UID) string {
 	return "urn:opendatahub:databaseclaim:" + string(uid)
+}
+
+// LoadInternalClientAuthConfig reads the provider-owned public trust and HBA
+// even while the signing Secret or cert-manager API is unavailable.
+func LoadInternalClientAuthConfig(
+	ctx context.Context, reader client.Reader, provider *infraApi.DatabaseProvider, operatorNamespace string,
+) (*corev1.ConfigMap, error) {
+	key := client.ObjectKey{
+		Namespace: InternalNamespace(provider, operatorNamespace),
+		Name:      InternalClientAuthConfigMapName(provider.Name),
+	}
+	config := &corev1.ConfigMap{}
+	if err := reader.Get(ctx, key, config); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	if !metav1.IsControlledBy(config, provider) {
+		return nil, nil
+	}
+	return config, nil
+}
+
+// InternalClientCAPEM returns the trust PostgreSQL uses to verify client leaves.
+func InternalClientCAPEM(
+	ctx context.Context, reader client.Reader, provider *infraApi.DatabaseProvider, operatorNamespace string,
+) ([]byte, error) {
+	config, err := LoadInternalClientAuthConfig(ctx, reader, provider, operatorNamespace)
+	if err != nil {
+		return nil, fmt.Errorf("reading Internal PostgreSQL client trust: %w", err)
+	}
+	if config == nil || config.Data[postgres.SecretKeyCA] == "" {
+		return nil, claimerrors.CertificateNotReady{Detail: "Internal PostgreSQL client CA trust is unavailable"}
+	}
+	caPEM := []byte(config.Data[postgres.SecretKeyCA])
+	if _, err := issuerCARoots(caPEM); err != nil {
+		return nil, err
+	}
+	return caPEM, nil
 }
 
 // ClientCertificateIssuerCAPEM loads the CA certificate PEM from issuerObj's

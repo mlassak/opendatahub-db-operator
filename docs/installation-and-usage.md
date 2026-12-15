@@ -150,9 +150,39 @@ Administrators must also configure PostgreSQL 16 or newer with client-CA trust, 
 privileges; see
 [External client-certificate login](external-client-certificates.md).
 
-Internal providers do not accept ClientCertificate claims yet. Those claims stay
-`Provisioned=False` with reason `ClientCertificateNotSupported` until Internal
-client-CA issuance and PostgreSQL certificate logins are wired.
+For an Internal provider, set `spec.internal.clientAuth: {}` and enable
+`spec.internal.tls` on the provider. The operator creates a dedicated client CA
+and namespaced Issuer in the operator namespace. Restrict access to the signing
+Secret and to certificate issuance in that namespace. PostgreSQL trusts the public
+client CA, and claim Secrets carry the CA that consumers use to verify the server.
+
+Enabling or disabling client authentication restarts the single PostgreSQL pod.
+The operator upgrade that introduces the managed login rules also restarts
+existing Internal PostgreSQL pods. The provider reuses its PVC and existing
+password credentials. Internal providers running PostgreSQL 15 or older use the
+image's password rules and retain configured server TLS. Certificate claims on
+those providers report `ClientCertificatePostgresVersionUnsupported`.
+
+Check `ClientAuthReady` for PostgreSQL certificate login readiness and
+`ClientCertificateIssuanceReady` for signer errors and the client CA's expiry date.
+During a signer outage, claims keep `Provisioned=True` while PostgreSQL still
+accepts their published credentials. When public client trust is unavailable,
+PostgreSQL continues to serve password claims and rejects certificate-only roles.
+
+Before enabling Internal client authentication, check password-based clients
+that already present a TLS client certificate. PostgreSQL checks any certificate
+presented during the TLS handshake against the provider's client CA. It rejects
+an untrusted certificate before password authentication starts.
+[PostgreSQL server TLS](https://www.postgresql.org/docs/16/ssl-tcp.html#SSL-CLIENT-CERTIFICATES)
+
+For libpq password connections, set `sslcertmode=disable` or
+`PGSSLCERTMODE=disable` if your libpq version supports it. With older versions,
+clear the connection's `sslcert` and `sslkey` settings and the `PGSSLCERT` and
+`PGSSLKEY` environment variables. Run the client with a profile that has no
+certificate at libpq's default path, such as `~/.postgresql/postgresql.crt`.
+Keep `sslmode=verify-full` and the server CA configured for these connections.
+[libpq connection options](https://www.postgresql.org/docs/16/libpq-connect.html#LIBPQ-CONNECT-SSLCERTMODE) ·
+[libpq certificate files](https://www.postgresql.org/docs/16/libpq-ssl.html#LIBPQ-SSL-CLIENTCERT)
 
 Apply the claim and check its `Provisioned` condition. The operator writes connection credentials to
 a Secret in the claim's namespace; by default, the Secret has the same name as the claim:

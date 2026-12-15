@@ -37,18 +37,21 @@ import (
 	dbcontroller "github.com/opendatahub-io/opendatahub-db-operator/pkg/controller"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/postgres"
 	pginstance "github.com/opendatahub-io/opendatahub-db-operator/pkg/postgres/instance"
+	"github.com/opendatahub-io/opendatahub-db-operator/pkg/resources/gvk"
 	secretvalue "github.com/opendatahub-io/opendatahub-db-operator/pkg/secret"
 	configv1 "github.com/openshift/api/config/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 const internalStatefulSetKind = "StatefulSet"
@@ -470,16 +473,33 @@ func TestInternalReadinessRequiresDesiredReplicaCount(t *testing.T) {
 		name          string
 		readyReplicas int32
 		ready         bool
+		serverVersion int
+		wantVersion   string
+		clientAuth    bool
 	}{
 		{name: "not ready", readyReplicas: 0},
-		{name: "ready", readyReplicas: pginstance.InternalPostgresReplicaCount, ready: true},
+		{name: "current server ready", readyReplicas: pginstance.InternalPostgresReplicaCount, ready: true,
+			serverVersion: 160013, wantVersion: "16.13"},
+		{
+			name: "older server stays ready for passwords", readyReplicas: pginstance.InternalPostgresReplicaCount,
+			ready: true, serverVersion: 150017, wantVersion: "15.17", clientAuth: true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 			provider := &infraApi.DatabaseProvider{ObjectMeta: metav1.ObjectMeta{Name: "internal"}, Spec: infraApi.DatabaseProviderSpec{Type: infraApi.ProviderTypeInternal, Internal: &infraApi.InternalProviderSpec{Namespace: "database-system"}}}
+			if tc.clientAuth {
+				provider.Spec.Internal.TLS = &infraApi.InternalProviderTLSSpec{}
+				provider.Spec.Internal.ClientAuth = &infraApi.InternalProviderClientAuthSpec{}
+			}
 			sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "internal", Namespace: "database-system"}, Status: appsv1.StatefulSetStatus{ReadyReplicas: tc.readyReplicas}}
 			secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "internal-admin", Namespace: "database-system"}, Data: map[string][]byte{postgres.SecretKeyHost: []byte("internal.database-system.svc"), postgres.SecretKeyPort: []byte("5432"), postgres.SecretKeyUser: []byte("postgres"), postgres.SecretKeyPassword: []byte("original-password"), postgres.SecretKeyDatabase: []byte("postgres")}}
-			m := &Controller{Options: Options{cfg: &moduleconfig.Config{}, PostgresClientFactory: func(_ context.Context, _ postgres.Config) (postgres.Client, error) { return &fakePostgresClient{}, nil }}}
+			m := &Controller{Options: Options{
+				cfg: &moduleconfig.Config{},
+				PostgresClientFactory: func(_ context.Context, _ postgres.Config) (postgres.Client, error) {
+					return &fakePostgresClient{version: tc.serverVersion}, nil
+				},
+			}}
 			rr := testRequest(t, testClient(t, sts, secret), provider)
 			rr.Conditions.Mark(ConditionTLSConfiguration, metav1.ConditionTrue)
 			g.Expect(m.internalReadinessAction(context.Background(), rr)).To(Succeed())
@@ -489,6 +509,190 @@ func TestInternalReadinessRequiresDesiredReplicaCount(t *testing.T) {
 			} else {
 				g.Expect(reachable.Status).To(Equal(metav1.ConditionFalse))
 			}
+			g.Expect(provider.Status.ServerVersion).To(Equal(tc.wantVersion))
+			if tc.clientAuth {
+				g.Expect(m.internalClientAuthReadinessAction(t.Context(), rr)).To(Succeed())
+				login := conditions.FindStatusCondition(provider, dbcontroller.ConditionClientAuthReady)
+				g.Expect(login).NotTo(BeNil())
+				g.Expect(login.Status).To(Equal(metav1.ConditionFalse))
+				g.Expect(login.Reason).To(Equal(dbcontroller.ReasonClientCertificatePostgresVersionUnsupported))
+			}
+		})
+	}
+}
+
+func TestInternalClientCAKeepsSigningKeyAndDetectsLoss(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	provider := &infraApi.DatabaseProvider{ObjectMeta: metav1.ObjectMeta{Name: "internal", UID: "provider-uid"}}
+	cli := testClient(t)
+	key := client.ObjectKey{Namespace: "operator-system", Name: "internal-client-ca-key"}
+
+	ca, err := ensureInternalClientCA(ctx, cli, key, provider, false)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(metav1.IsControlledBy(ca, provider)).To(BeTrue())
+	_, err = validateInternalClientCA(ca, time.Now())
+	g.Expect(err).NotTo(HaveOccurred())
+	current, err := ensureInternalClientCA(ctx, cli, key, provider, true)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(current.ResourceVersion).To(Equal(ca.ResourceVersion))
+
+	g.Expect(cli.Delete(ctx, current)).To(Succeed())
+	_, err = ensureInternalClientCA(ctx, cli, key, provider, true)
+	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "an established issuer must not get a replacement signing key")
+}
+
+func TestInternalClientCAReconcilesIssuerWithProviderOwner(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	provider := &infraApi.DatabaseProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "internal", UID: "provider-uid"},
+		Spec: infraApi.DatabaseProviderSpec{
+			Type: infraApi.ProviderTypeInternal,
+			Internal: &infraApi.InternalProviderSpec{
+				TLS:        &infraApi.InternalProviderTLSSpec{},
+				ClientAuth: &infraApi.InternalProviderClientAuthSpec{},
+			},
+		},
+	}
+	cfg := &moduleconfig.Config{OperatorNamespace: "operator-system"}
+	issuerKey := client.ObjectKey{Namespace: cfg.OperatorNamespace, Name: "internal-client-ca"}
+	secretKey := client.ObjectKey{Namespace: issuerKey.Namespace, Name: issuerKey.Name + "-key"}
+	issuer := desiredClientCAIssuer(issuerKey, secretKey.Name)
+	ready := []any{map[string]any{"type": "Ready", "status": "True"}}
+	g.Expect(unstructured.SetNestedSlice(issuer.Object, ready, "status", "conditions")).To(Succeed())
+	cli := testClient(t, issuer)
+	_, err := ensureInternalClientCA(ctx, cli, secretKey, provider, false)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	controller := NewController(cfg)
+	rr := testRequest(t, cli, provider)
+	_, err = controller.reconcileInternalClientAuth(ctx, rr, provider)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(rr.Resources).To(HaveLen(2))
+	desired := &rr.Resources[0]
+	g.Expect(desired.GroupVersionKind()).To(Equal(gvk.CertManagerIssuer))
+	g.Expect(client.ObjectKeyFromObject(desired)).To(Equal(issuerKey))
+	g.Expect(metav1.IsControlledBy(desired, provider)).To(BeTrue())
+
+	g.Expect(cli.Get(ctx, issuerKey, issuer)).To(Succeed())
+	issuer.SetOwnerReferences(desired.GetOwnerReferences())
+	g.Expect(cli.Update(ctx, issuer)).To(Succeed())
+	state, err := controller.reconcileInternalClientAuth(ctx, testRequest(t, cli, provider), provider)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(state.blocker).To(BeEmpty())
+}
+
+func TestAddInternalResourcesRendersStatefulSetWhenClientCAIsUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		appliedTrust bool
+		invalidCA    bool
+		blocker      string
+	}{
+		{name: "signing Secret and Issuer lost", appliedTrust: true, blocker: "Restore the Internal client CA signing Secret"},
+		{name: "invalid signing Secret", appliedTrust: true, invalidCA: true, blocker: "matching private key"},
+		{name: "no public trust remains", blocker: "Restore the Internal client CA signing Secret"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			provider := &infraApi.DatabaseProvider{
+				ObjectMeta: metav1.ObjectMeta{Name: "internal", UID: "recovering-provider-uid"},
+				Spec: infraApi.DatabaseProviderSpec{
+					Type: infraApi.ProviderTypeInternal,
+					Internal: &infraApi.InternalProviderSpec{
+						Namespace:  "database-system",
+						TLS:        &infraApi.InternalProviderTLSSpec{},
+						ClientAuth: &infraApi.InternalProviderClientAuthSpec{},
+					},
+				},
+			}
+			cfg := &moduleconfig.Config{OperatorNamespace: "operator-system"}
+			issuerKey := client.ObjectKey{Namespace: cfg.OperatorNamespace, Name: "internal-client-ca"}
+			secretKey := client.ObjectKey{Namespace: issuerKey.Namespace, Name: issuerKey.Name + "-key"}
+			ca, err := newInternalClientCA(secretKey, time.Now())
+			g.Expect(err).NotTo(HaveOccurred())
+			const trustName = "internal-client-auth"
+			cli := testClient(t)
+			var trust pginstance.ClientAuth
+			if tc.appliedTrust {
+				var applied *corev1.ConfigMap
+				applied, trust = pginstance.ClientAuthConfig(provider.Spec.Internal.Namespace, trustName, ca.Data[corev1.TLSCertKey])
+				g.Expect(controllerutil.SetControllerReference(provider, applied, cli.Scheme())).To(Succeed())
+				g.Expect(cli.Create(ctx, applied)).To(Succeed())
+			} else {
+				g.Expect(cli.Create(ctx, desiredClientCAIssuer(issuerKey, secretKey.Name))).To(Succeed())
+			}
+			if tc.invalidCA {
+				ca.Data[corev1.TLSPrivateKeyKey] = []byte("invalid key")
+				g.Expect(controllerutil.SetControllerReference(provider, ca, cli.Scheme())).To(Succeed())
+				g.Expect(cli.Create(ctx, ca)).To(Succeed())
+			}
+
+			controller := NewController(cfg)
+			rr := testRequest(t, cli, provider)
+			g.Expect(controller.addInternalResources(ctx, rr, provider, TLSState{
+				Enabled: true, Ready: true, TLSSecretHash: "renewed-server-tls",
+			}, false)).To(Succeed())
+			sts := &appsv1.StatefulSet{}
+			for _, resource := range rr.Resources {
+				g.Expect(resource.GetName()).NotTo(Equal(trustName), "preserve the applied ConfigMap contents while issuance is blocked")
+				if resource.GetKind() == internalStatefulSetKind {
+					g.Expect(runtime.DefaultUnstructuredConverter.FromUnstructured(resource.Object, sts)).To(Succeed())
+				}
+			}
+			g.Expect(sts.Name).To(Equal(provider.Name))
+			g.Expect(sts.Spec.Template.Annotations).To(HaveKeyWithValue("db.infrastructure.opendatahub.io/tls-secret-hash", "renewed-server-tls"))
+			g.Expect(sts.Spec.Template.Annotations[pginstance.ClientAuthConfigHashAnnotation]).To(Equal(trust.ConfigHash))
+			g.Expect(sts.Spec.Template.Spec.Volumes).To(ContainElement(HaveField("PersistentVolumeClaim.ClaimName", provider.Name)))
+			if tc.appliedTrust {
+				sts.Generation = 1
+				sts.Status = appsv1.StatefulSetStatus{
+					ObservedGeneration: 1, CurrentRevision: "ready", UpdateRevision: "ready", ReadyReplicas: 1, UpdatedReplicas: 1,
+				}
+				g.Expect(cli.Create(ctx, sts)).To(Succeed())
+				rr.Conditions.MarkTrue(ConditionReachable)
+				rr.Extensions[internalServerVersionKey] = postgres.Version{Major: 16}
+			}
+			g.Expect(controller.internalClientAuthReadinessAction(ctx, rr)).To(Succeed())
+			issuance := conditions.FindStatusCondition(provider, dbcontroller.ConditionClientCertificateIssuanceReady)
+			g.Expect(issuance).NotTo(BeNil())
+			g.Expect(issuance.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(issuance.Message).To(ContainSubstring(tc.blocker))
+			g.Expect(conditions.IsStatusConditionTrue(provider, dbcontroller.ConditionClientAuthReady)).To(Equal(tc.appliedTrust))
+		})
+	}
+}
+
+func TestClientAuthRolloutReadiness(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*appsv1.StatefulSet)
+		ready  bool
+	}{
+		{name: "current ready replica", mutate: func(_ *appsv1.StatefulSet) {}, ready: true},
+		{name: "old template", mutate: func(sts *appsv1.StatefulSet) { sts.Spec.Template.Annotations = nil }},
+		{name: "old generation", mutate: func(sts *appsv1.StatefulSet) { sts.Status.ObservedGeneration-- }},
+		{name: "old replica", mutate: func(sts *appsv1.StatefulSet) { sts.Status.CurrentRevision = "old" }},
+		{name: "starting replica", mutate: func(sts *appsv1.StatefulSet) { sts.Status.ReadyReplicas = 0 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sts := &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{Generation: 2},
+				Spec: appsv1.StatefulSetSpec{Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{pginstance.ClientAuthConfigHashAnnotation: "new-config"}},
+				}},
+				Status: appsv1.StatefulSetStatus{
+					ObservedGeneration: 2,
+					ReadyReplicas:      1,
+					UpdatedReplicas:    1,
+					CurrentRevision:    "new",
+					UpdateRevision:     "new",
+				},
+			}
+			tc.mutate(sts)
+			NewWithT(t).Expect(clientAuthRolloutReady(sts, "new-config")).To(Equal(tc.ready))
 		})
 	}
 }
@@ -647,6 +851,122 @@ func TestReconcileInternalActionReportsMissingCertManager(t *testing.T) {
 	g.Expect(rr.Resources).To(BeEmpty())
 }
 
+func TestInternalClientAuthReadinessWithoutCertManager(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		rolledOut bool
+		want      metav1.ConditionStatus
+	}{
+		{name: "deployed public trust", rolledOut: true, want: metav1.ConditionTrue},
+		{name: "public trust rollout pending", want: metav1.ConditionFalse},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			provider := &infraApi.DatabaseProvider{
+				ObjectMeta: metav1.ObjectMeta{Name: "internal", UID: "deployed-client-auth-provider", Generation: 2},
+				Spec: infraApi.DatabaseProviderSpec{
+					Type: infraApi.ProviderTypeInternal,
+					Internal: &infraApi.InternalProviderSpec{
+						Namespace:  "database-system",
+						TLS:        &infraApi.InternalProviderTLSSpec{},
+						ClientAuth: &infraApi.InternalProviderClientAuthSpec{},
+					},
+				},
+			}
+			ca, err := newInternalClientCA(client.ObjectKey{Name: "client-ca"}, time.Now())
+			g.Expect(err).NotTo(HaveOccurred())
+			bundle, trust := pginstance.ClientAuthConfig(provider.Spec.Internal.Namespace, "internal-client-auth", ca.Data[corev1.TLSCertKey])
+			sts := &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{Name: provider.Name, Namespace: bundle.Namespace, Generation: 1},
+				Status: appsv1.StatefulSetStatus{
+					ObservedGeneration: 1, CurrentRevision: "ready", UpdateRevision: "ready", ReadyReplicas: 1, UpdatedReplicas: 1,
+				},
+			}
+			if tc.rolledOut {
+				sts.Spec.Template.Annotations = map[string]string{pginstance.ClientAuthConfigHashAnnotation: trust.ConfigHash}
+			}
+			cli := testClient(t, sts)
+			g.Expect(controllerutil.SetControllerReference(provider, bundle, cli.Scheme())).To(Succeed())
+			g.Expect(cli.Create(t.Context(), bundle)).To(Succeed())
+			m := NewController(&moduleconfig.Config{})
+			rr := testRequest(t, cli, provider)
+			rr.Conditions.MarkTrue(dbcontroller.ConditionClientAuthReady, conditions.WithObservedGeneration(1))
+			g.Expect(m.reconcileInternalAction(t.Context(), rr)).To(Succeed())
+			g.Expect(rr.Resources).To(BeEmpty())
+			rr.Conditions.MarkTrue(ConditionReachable)
+			rr.Extensions = map[string]any{internalServerVersionKey: postgres.Version{Major: 16}}
+			g.Expect(m.internalClientAuthReadinessAction(t.Context(), rr)).To(Succeed())
+
+			login := conditions.FindStatusCondition(provider, dbcontroller.ConditionClientAuthReady)
+			g.Expect(login).NotTo(BeNil())
+			g.Expect(login.ObservedGeneration).To(Equal(provider.Generation))
+			g.Expect(login.Status).To(Equal(tc.want))
+			issuance := conditions.FindStatusCondition(provider, dbcontroller.ConditionClientCertificateIssuanceReady)
+			g.Expect(issuance).NotTo(BeNil())
+			g.Expect(issuance.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(issuance.ObservedGeneration).To(Equal(provider.Generation))
+		})
+	}
+}
+
+func TestInternalClientAuthReadinessWhenVersionQueryFails(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		rolledOut  bool
+		wantStatus metav1.ConditionStatus
+		wantReason string
+	}{
+		{"deployed login rules", true, metav1.ConditionUnknown, dbcontroller.ReasonClientCertificatePostgresVersionUnknown},
+		{"login rules rollout pending", false, metav1.ConditionFalse, dbcontroller.ReasonClientAuthNotReady},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			provider := &infraApi.DatabaseProvider{
+				ObjectMeta: metav1.ObjectMeta{Name: "internal", Generation: 2},
+				Spec: infraApi.DatabaseProviderSpec{Type: infraApi.ProviderTypeInternal, Internal: &infraApi.InternalProviderSpec{
+					Namespace:  "database-system",
+					TLS:        &infraApi.InternalProviderTLSSpec{},
+					ClientAuth: &infraApi.InternalProviderClientAuthSpec{},
+				}},
+			}
+			const configHash = "client-trust-hash"
+			sts := &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{Name: provider.Name, Namespace: provider.Spec.Internal.Namespace, Generation: 1},
+				Status: appsv1.StatefulSetStatus{
+					ObservedGeneration: 1, CurrentRevision: "active", UpdateRevision: "active", ReadyReplicas: 1, UpdatedReplicas: 1,
+				},
+			}
+			if tc.rolledOut {
+				sts.Spec.Template.Annotations = map[string]string{pginstance.ClientAuthConfigHashAnnotation: configHash}
+			}
+			adminSecret := externalAdminSecret()
+			adminSecret.Name = dbcontroller.InternalAdminSecretName(provider.Name)
+			pg := &fakePostgresClient{versionErr: context.DeadlineExceeded}
+			m := &Controller{Options: Options{
+				cfg:                   &moduleconfig.Config{},
+				PostgresClientFactory: func(_ context.Context, _ postgres.Config) (postgres.Client, error) { return pg, nil },
+			}}
+			rr := testRequest(t, testClient(t, sts, adminSecret), provider)
+			rr.Extensions = map[string]any{clientAuthStateKey: internalClientAuthState{
+				config: pginstance.ClientAuth{ConfigHash: configHash},
+			}}
+			g.Expect(m.internalReadinessAction(t.Context(), rr)).To(Succeed())
+			g.Expect(conditions.IsStatusConditionTrue(provider, ConditionReachable)).To(BeTrue())
+			g.Expect(m.internalClientAuthReadinessAction(t.Context(), rr)).To(Succeed())
+
+			login := conditions.FindStatusCondition(provider, dbcontroller.ConditionClientAuthReady)
+			g.Expect(login).NotTo(BeNil())
+			g.Expect(login.Status).To(Equal(tc.wantStatus))
+			g.Expect(login.Reason).To(Equal(tc.wantReason))
+			g.Expect(login.ObservedGeneration).To(Equal(provider.Generation))
+			issuance := conditions.FindStatusCondition(provider, dbcontroller.ConditionClientCertificateIssuanceReady)
+			g.Expect(issuance).NotTo(BeNil())
+			g.Expect(issuance.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(issuance.Message).To(ContainSubstring("PostgreSQL server version"))
+		})
+	}
+}
+
 func externalProvider() *infraApi.DatabaseProvider {
 	return &infraApi.DatabaseProvider{
 		ObjectMeta: metav1.ObjectMeta{Name: "external"},
@@ -714,8 +1034,9 @@ func testRequest(t *testing.T, cli client.Client, provider *infraApi.DatabasePro
 }
 
 type fakePostgresClient struct {
-	version int
-	pingErr error
+	version    int
+	pingErr    error
+	versionErr error
 }
 
 func (c *fakePostgresClient) Config() postgres.Config { return postgres.Config{} }
@@ -730,7 +1051,7 @@ func (c *fakePostgresClient) Query(context.Context, string, ...any) (postgres.Ro
 	return nil, errors.New("unexpected query")
 }
 func (c *fakePostgresClient) QueryRow(context.Context, string, ...any) (pgx.Row, error) {
-	return fakePostgresRow{version: c.version}, nil
+	return fakePostgresRow{version: c.version}, c.versionErr
 }
 
 type fakePostgresRow struct{ version int }

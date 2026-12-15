@@ -337,11 +337,9 @@ func TestSchemaClaimAPIUnavailable(t *testing.T) {
 	))).To(BeFalse(), "Forbidden is a real misconfiguration and should retry")
 }
 
-func TestProvisionAction_InternalClientCertificateNotSupported(t *testing.T) {
-	g := NewWithT(t)
-
+func TestProvisionAction_InternalClientCertificateWaitsForCurrentProviderReadiness(t *testing.T) {
 	provider := &infraApi.DatabaseProvider{
-		ObjectMeta: metav1.ObjectMeta{Name: "rhai-db"},
+		ObjectMeta: metav1.ObjectMeta{Name: "rhai-db", Generation: 2},
 		Spec: infraApi.DatabaseProviderSpec{
 			Type: infraApi.ProviderTypeInternal,
 			Internal: &infraApi.InternalProviderSpec{
@@ -355,6 +353,11 @@ func TestProvisionAction_InternalClientCertificateNotSupported(t *testing.T) {
 				Conditions: []fwapi.Condition{{
 					Type:   "Reachable",
 					Status: metav1.ConditionTrue,
+				}, {
+					Type:    dbcontroller.ConditionClientAuthReady,
+					Status:  metav1.ConditionFalse,
+					Reason:  dbcontroller.ReasonClientCertificatePostgresVersionUnsupported,
+					Message: "PostgreSQL 16 or newer is required",
 				}},
 			},
 		},
@@ -362,7 +365,7 @@ func TestProvisionAction_InternalClientCertificateNotSupported(t *testing.T) {
 	issuer := &unstructured.Unstructured{Object: map[string]any{}}
 	issuer.SetGroupVersionKind(gvk.CertManagerIssuer)
 	issuer.SetName(dbcontroller.InternalClientCAIssuerName(provider.Name))
-	issuer.SetNamespace("database-system")
+	issuer.SetNamespace("odh-db-operator-system")
 	claim := &infraApi.DatabaseClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "analytics", Namespace: "app", UID: "claim-uid"},
 		Spec: infraApi.DatabaseClaimSpec{
@@ -372,30 +375,44 @@ func TestProvisionAction_InternalClientCertificateNotSupported(t *testing.T) {
 		},
 		Status: infraApi.DatabaseClaimStatus{Provider: "rhai-db"},
 	}
-	issuance := ownerlessIssuanceSecret(claim, "database-system")
+	issuance := ownerlessIssuanceSecret(claim, "odh-db-operator-system")
 
-	cli := fake.NewClientBuilder().WithScheme(claimTestScheme(t)).WithObjects(provider, issuer, issuance, claim).Build()
-	factoryCalls := 0
-	rr := claimTestRequest(t, cli, claim)
-	m := &Controller{Options: Options{
-		cfg: &moduleconfig.Config{OperatorNamespace: "odh-db-operator-system"},
-		PostgresClientFactory: func(_ context.Context, _ postgres.Config) (postgres.Client, error) {
-			factoryCalls++
-			return nil, fmt.Errorf("must not open PostgreSQL for Internal ClientCertificate")
-		},
-	}}
-
-	err := m.provisionAction(context.Background(), rr)
-	g.Expect(err).To(HaveOccurred())
-	var stop odherrors.StopError
-	g.Expect(errors.As(err, &stop)).To(BeTrue())
-	g.Expect(stop.RequeueAfter()).To(BeZero())
-	g.Expect(factoryCalls).To(Equal(0))
-	g.Expect(rr.Resources).To(BeEmpty())
-	provisioned := conditions.FindStatusCondition(claim, ConditionProvisioned)
-	g.Expect(provisioned).NotTo(BeNil())
-	g.Expect(provisioned.Status).To(Equal(metav1.ConditionFalse))
-	g.Expect(provisioned.Reason).To(Equal(dbcontroller.ReasonClientCertificateNotSupported))
+	for _, tc := range []struct {
+		name               string
+		observedGeneration int64
+		wantReason         string
+	}{
+		{"stale readiness", 1, dbcontroller.ReasonClientAuthNotReady},
+		{"current server version is unsupported", 2, dbcontroller.ReasonClientCertificatePostgresVersionUnsupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			currentProvider := provider.DeepCopy()
+			currentProvider.Status.Conditions[1].ObservedGeneration = tc.observedGeneration
+			currentClaim := claim.DeepCopy()
+			cli := fake.NewClientBuilder().WithScheme(claimTestScheme(t)).WithObjects(currentProvider, issuer, issuance, currentClaim).Build()
+			factoryCalls := 0
+			rr := claimTestRequest(t, cli, currentClaim)
+			m := &Controller{Options: Options{
+				cfg: &moduleconfig.Config{OperatorNamespace: "odh-db-operator-system"},
+				PostgresClientFactory: func(_ context.Context, _ postgres.Config) (postgres.Client, error) {
+					factoryCalls++
+					return nil, fmt.Errorf("must not open PostgreSQL for Internal ClientCertificate")
+				},
+			}}
+			err := m.provisionAction(t.Context(), rr)
+			g.Expect(err).To(HaveOccurred())
+			var stop odherrors.StopError
+			g.Expect(errors.As(err, &stop)).To(BeTrue())
+			g.Expect(stop.RequeueAfter()).To(BeNumerically(">", 0))
+			g.Expect(factoryCalls).To(Equal(0))
+			g.Expect(rr.Resources).To(BeEmpty())
+			provisioned := conditions.FindStatusCondition(currentClaim, ConditionProvisioned)
+			g.Expect(provisioned).NotTo(BeNil())
+			g.Expect(provisioned.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(provisioned.Reason).To(Equal(tc.wantReason))
+		})
+	}
 }
 
 func TestProvisionAction_CertManagerUnavailable(t *testing.T) {
@@ -614,10 +631,10 @@ func TestCleanupAction_DeletesClientCertificate(t *testing.T) {
 	provider.Spec.Internal.TLS = &infraApi.InternalProviderTLSSpec{}
 	provider.Spec.Internal.ClientAuth = &infraApi.InternalProviderClientAuthSpec{}
 	cert := dbcontroller.DesiredClientCertificate(claim, dbcontroller.ClientCertificateIssuer{
-		Namespace: "database-system",
+		Namespace: "odh-db-operator-system",
 		IssuerRef: infraApi.CertManagerIssuerRef{Name: "rhai-db-client-ca"},
 	})
-	issuance := ownerlessIssuanceSecret(claim, "database-system")
+	issuance := ownerlessIssuanceSecret(claim, "odh-db-operator-system")
 	credSecret := ownedCredentialsSecret(t, claim)
 	cli := fakeCleanupClient(t, provider, adminSecret, claim, credSecret, cert, issuance)
 
@@ -644,7 +661,7 @@ func TestCleanupAction_DeletesOwnerlessIssuanceSecretWhenCertificateGone(t *test
 	claim.Spec.Auth = &infraApi.DatabaseClaimAuthSpec{Method: infraApi.DatabaseClaimAuthClientCertificate}
 	provider.Spec.Internal.TLS = &infraApi.InternalProviderTLSSpec{}
 	provider.Spec.Internal.ClientAuth = &infraApi.InternalProviderClientAuthSpec{}
-	issuance := ownerlessIssuanceSecret(claim, "database-system")
+	issuance := ownerlessIssuanceSecret(claim, "odh-db-operator-system")
 	cli := fakeCleanupClient(t, provider, adminSecret, claim, issuance)
 
 	err := newCleanupController(&cleanupPG{databases: map[string]bool{"analytics": true}}).cleanupAction(
@@ -664,7 +681,7 @@ func TestCleanupAction_DeletesClientCertificateAfterClientAuthRemoved(t *testing
 	claim, provider, adminSecret := cleanupFixtures()
 	claim.Spec.Auth = &infraApi.DatabaseClaimAuthSpec{Method: infraApi.DatabaseClaimAuthClientCertificate}
 	cert := dbcontroller.DesiredClientCertificate(claim, dbcontroller.ClientCertificateIssuer{
-		Namespace: "database-system",
+		Namespace: "odh-db-operator-system",
 		IssuerRef: infraApi.CertManagerIssuerRef{Name: "rhai-db-client-ca"},
 	})
 	cli := fakeCleanupClient(t, provider, adminSecret, claim, cert)
@@ -679,7 +696,7 @@ func TestCleanupAction_DeletesClientCertificateAfterClientAuthRemoved(t *testing
 	got.SetGroupVersionKind(cert.GroupVersionKind())
 	err = cli.Get(context.Background(), client.ObjectKeyFromObject(cert), got)
 	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(),
-		"Certificate in the Internal namespace must be deleted after clientAuth is removed, got: %v", err)
+		"Certificate in the operator namespace must be deleted after clientAuth is removed, got: %v", err)
 }
 
 func TestCleanupAction_SkipsCredentialsSecretOwnedByOtherClaim(t *testing.T) {

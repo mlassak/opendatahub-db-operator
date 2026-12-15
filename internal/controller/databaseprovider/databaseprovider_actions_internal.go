@@ -35,7 +35,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
+
+const internalServerVersionKey = "databaseprovider.internalServerVersion"
 
 func (m *Controller) reconcileInternalAction(
 	ctx context.Context,
@@ -59,6 +62,9 @@ func (m *Controller) reconcileInternalAction(
 		}
 		if !available {
 			dbcontroller.MarkCertManagerMissing(rr)
+			if obj.Spec.Internal.ClientAuth != nil {
+				markClientCertificateIssuancePending(rr, "Install cert-manager to issue PostgreSQL client certificates")
+			}
 			return nil
 		}
 	}
@@ -155,14 +161,25 @@ func (m *Controller) addInternalResources(
 	if err != nil {
 		return fmt.Errorf("resolving internal resource data: %w", err)
 	}
-
+	if obj.Spec.Internal.ClientAuth != nil {
+		state, err := m.reconcileInternalClientAuth(ctx, rr, obj)
+		if err != nil {
+			markClientCertificateIssuancePending(rr, err.Error())
+			return err
+		}
+		if rr.Extensions == nil {
+			rr.Extensions = make(map[string]any)
+		}
+		rr.Extensions[clientAuthStateKey] = state
+		data.ClientAuth = state.config
+	}
 	pgres, err := pginstance.Resources(ctx, data)
 	if err != nil {
 		return fmt.Errorf("rendering internal resources: %w", err)
 	}
 
 	for i := range pgres {
-		if tlsState.Enabled && !tlsState.Ready && pgres[i].GetKind() == "StatefulSet" {
+		if pgres[i].GetKind() == "StatefulSet" && tlsState.Enabled && !tlsState.Ready {
 			continue
 		}
 		if err := rr.AddResources(&pgres[i]); err != nil {
@@ -195,6 +212,7 @@ func (m *Controller) internalReadinessAction(
 	if obj.Spec.Type != infraApi.ProviderTypeInternal {
 		return nil
 	}
+	obj.Status.ServerVersion = ""
 
 	sts := &appsv1.StatefulSet{}
 	sts.Namespace = dbcontroller.InternalNamespace(obj, m.cfg.OperatorNamespace)
@@ -224,7 +242,8 @@ func (m *Controller) internalReadinessAction(
 		return nil
 	}
 	cfg = m.cfg.WithPostgresTracing(cfg)
-	if err := m.probeInternalAdminConnection(ctx, cfg); err != nil {
+	version, err := m.probeInternalAdminConnection(ctx, cfg)
+	if err != nil {
 		markReachable(rr, obj, metav1.ConditionFalse,
 			conditions.WithReason("AdminConnectionFailed"),
 			conditions.WithMessagef(
@@ -232,6 +251,13 @@ func (m *Controller) internalReadinessAction(
 				err,
 			))
 		return nil
+	}
+	if version.Major > 0 {
+		obj.Status.ServerVersion = version.String()
+		if rr.Extensions == nil {
+			rr.Extensions = make(map[string]any)
+		}
+		rr.Extensions[internalServerVersionKey] = version
 	}
 
 	markReachable(rr, obj, metav1.ConditionTrue,
@@ -241,7 +267,7 @@ func (m *Controller) internalReadinessAction(
 	return nil
 }
 
-func (m *Controller) probeInternalAdminConnection(ctx context.Context, cfg postgres.Config) error {
+func (m *Controller) probeInternalAdminConnection(ctx context.Context, cfg postgres.Config) (postgres.Version, error) {
 	factory := m.PostgresClientFactory
 	if factory == nil {
 		factory = postgres.DefaultClientFactory
@@ -250,8 +276,15 @@ func (m *Controller) probeInternalAdminConnection(ctx context.Context, cfg postg
 	defer cancel()
 	pgClient, err := factory(probeCtx, cfg)
 	if err != nil {
-		return err
+		return postgres.Version{}, err
 	}
 	defer pgClient.Close()
-	return pgClient.Ping(probeCtx)
+	if err := pgClient.Ping(probeCtx); err != nil {
+		return postgres.Version{}, err
+	}
+	version, err := postgres.ServerVersion(probeCtx, pgClient)
+	if err != nil {
+		log.FromContext(ctx).V(1).Info("Could not read Internal PostgreSQL server version", "error", err)
+	}
+	return version, nil
 }

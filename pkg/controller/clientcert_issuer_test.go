@@ -63,7 +63,7 @@ func TestResolveClientCertificateIssuer_Internal(t *testing.T) {
 
 	got, err := controller.ResolveClientCertificateIssuer(provider, testOperatorNamespace)
 	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(got.Namespace).To(Equal("opendatahub-db"))
+	g.Expect(got.Namespace).To(Equal(testOperatorNamespace))
 	g.Expect(got.IssuerRef.Name).To(Equal("rhai-db-client-ca"))
 	g.Expect(got.IssuerRef.Kind).To(Equal("Issuer"))
 	g.Expect(got.IssuerRef.Group).To(Equal("cert-manager.io"))
