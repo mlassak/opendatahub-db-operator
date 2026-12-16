@@ -35,6 +35,8 @@ import (
 	infraApi "github.com/opendatahub-io/opendatahub-db-operator/api/infrastructure/v1alpha1"
 	dbcontroller "github.com/opendatahub-io/opendatahub-db-operator/pkg/controller"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/postgres"
+	pginstance "github.com/opendatahub-io/opendatahub-db-operator/pkg/postgres/instance"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
@@ -96,6 +98,52 @@ test "$result" = 42
 	foreign := untrustedClientCertificate(t, password.Namespace, string(cert.Data[postgres.SecretKeyUser]))
 	g.Expect(cli.Create(ctx, foreign)).To(Succeed())
 	runPod(t, ctx, cli, restCfg, certificateLoginPod(cert, other.Name, foreign.Name, image))
+	t.Run("replace-client-ca", func(t *testing.T) {
+		verifyInternalClientCARotation(t, ctx, cli, restCfg, provider.Name, operatorNamespace, image, cert, other, foreign.Name)
+	})
+}
+
+func verifyInternalClientCARotation(t *testing.T, ctx context.Context, cli client.Client, restCfg *rest.Config,
+	provider, operatorNamespace, image string, first, second *corev1.Secret, foreignName string,
+) {
+	t.Helper()
+	g := NewWithT(t)
+	key := client.ObjectKey{Namespace: operatorNamespace, Name: dbcontroller.InternalClientCAIssuerName(provider) + "-key"}
+	signer := &corev1.Secret{}
+	g.Expect(cli.Get(ctx, key, signer)).To(Succeed())
+	now := time.Now()
+	replacement := selfSignedClientCredential(t, &x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: key.Name},
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(24 * time.Hour),
+		BasicConstraintsValid: true, IsCA: true, MaxPathLenZero: true,
+		KeyUsage: x509.KeyUsageCertSign,
+	})
+	before := signer.DeepCopy()
+	signer.Data = replacement
+	g.Expect(cli.Patch(ctx, signer, client.MergeFrom(before))).To(Succeed())
+
+	ca := replacement[corev1.TLSCertKey]
+	trustKey := client.ObjectKey{Namespace: operatorNamespace, Name: dbcontroller.InternalClientAuthConfigMapName(provider)}
+	rotated := &corev1.Secret{}
+	// The provider can observe the signing Secret and updated claims on separate polls.
+	g.Eventually(func(g Gomega) {
+		for _, previous := range []*corev1.Secret{first, second} {
+			fresh := &corev1.Secret{}
+			g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(previous), fresh)).To(Succeed())
+			g.Expect(fresh.UID).To(Equal(previous.UID))
+			g.Expect(bytes.Equal(fresh.Data[postgres.SecretKeyTLSCert], previous.Data[postgres.SecretKeyTLSCert])).To(BeFalse())
+			g.Expect(dbcontroller.ValidateClientCertificatePair(fresh.Data[postgres.SecretKeyTLSCert], fresh.Data[postgres.SecretKeyTLSKey],
+				string(previous.Data[postgres.SecretKeyUser]), ca)).To(Succeed())
+		}
+		trust := &corev1.ConfigMap{}
+		g.Expect(cli.Get(ctx, trustKey, trust)).To(Succeed())
+		g.Expect(trust.Data[postgres.SecretKeyCA]).To(Equal(string(ca)))
+		sts := &appsv1.StatefulSet{}
+		g.Expect(cli.Get(ctx, client.ObjectKey{Namespace: operatorNamespace, Name: provider}, sts)).To(Succeed())
+		g.Expect(pginstance.ClientAuthRolloutReady(sts, pginstance.ClientAuthFromConfigMap(trust).ConfigHash)).To(BeTrue())
+		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(first), rotated)).To(Succeed())
+	}).WithTimeout(7 * time.Minute).WithPolling(time.Second).Should(Succeed())
+	runPod(t, ctx, cli, restCfg, certificateLoginPod(rotated, second.Name, foreignName, image))
 }
 
 func provisionInternalCertificateClaim(
@@ -188,9 +236,6 @@ reject_login 'valid client certificate'
 // issuer PostgreSQL has never been configured to trust.
 func untrustedClientCertificate(t *testing.T, namespace, role string) *corev1.Secret {
 	t.Helper()
-	g := NewWithT(t)
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	g.Expect(err).NotTo(HaveOccurred())
 	now := time.Now()
 	leaf := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
@@ -200,16 +245,24 @@ func untrustedClientCertificate(t *testing.T, namespace, role string) *corev1.Se
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}
-	cert, err := x509.CreateCertificate(rand.Reader, leaf, leaf, &key.PublicKey, key)
-	g.Expect(err).NotTo(HaveOccurred())
-	privateKey, err := x509.MarshalPKCS8PrivateKey(key)
-	g.Expect(err).NotTo(HaveOccurred())
 	return &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, GenerateName: "untrusted-client-"},
 		Type:       corev1.SecretTypeTLS,
-		Data: map[string][]byte{
-			corev1.TLSCertKey:       pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert}),
-			corev1.TLSPrivateKeyKey: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privateKey}),
-		},
+		Data:       selfSignedClientCredential(t, leaf),
+	}
+}
+
+func selfSignedClientCredential(t *testing.T, template *x509.Certificate) map[string][]byte {
+	t.Helper()
+	g := NewWithT(t)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	g.Expect(err).NotTo(HaveOccurred())
+	cert, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	g.Expect(err).NotTo(HaveOccurred())
+	privateKey, err := x509.MarshalPKCS8PrivateKey(key)
+	g.Expect(err).NotTo(HaveOccurred())
+	return map[string][]byte{
+		corev1.TLSCertKey:       pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert}),
+		corev1.TLSPrivateKeyKey: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privateKey}),
 	}
 }

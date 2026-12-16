@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -40,6 +41,7 @@ import (
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/controller/claimerrors"
 	dbmetrics "github.com/opendatahub-io/opendatahub-db-operator/pkg/metrics"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/postgres"
+	pginstance "github.com/opendatahub-io/opendatahub-db-operator/pkg/postgres/instance"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/resources/gvk"
 )
 
@@ -169,7 +171,7 @@ func (m *Controller) provisionAction(ctx context.Context, rr *odhtypes.Reconcili
 	if _, missingIssuer := errors.AsType[claimerrors.IssuerNotFound](err); missingIssuer && provider.Spec.Type == infraApi.ProviderTypeInternal {
 		return m.keepPublishedClientCertificate(ctx, rr, obj, provider, err.Error())
 	}
-	if certErr := m.finishClientCertificateProvision(rr, obj, provider, err); certErr != nil {
+	if certErr := m.finishClientCertificateProvision(ctx, rr, obj, provider, err); certErr != nil {
 		return certErr
 	}
 	if err != nil {
@@ -210,7 +212,7 @@ func (m *Controller) requireClientCertificateProvider(
 		}
 		if reason, message := providerConditionBlocker(provider, dbcontroller.ConditionClientAuthReady,
 			fmt.Sprintf("Waiting for DatabaseProvider %q to configure PostgreSQL certificate logins", provider.Name)); message != "" {
-			if reason == dbcontroller.ReasonClientCertificatePostgresVersionUnknown {
+			if reason == dbcontroller.ReasonClientCertificatePostgresVersionUnknown || reason == dbcontroller.ReasonClientCARolloutPending {
 				return m.keepPublishedClientCertificate(ctx, rr, claim, provider, message)
 			}
 			if reason != dbcontroller.ReasonClientCertificatePostgresVersionUnsupported {
@@ -280,7 +282,7 @@ func (m *Controller) refreshPublishedClientCertificateTrust(
 	if err != nil {
 		return postgres.Config{}, err
 	}
-	if !clientCertificateSecretUsable(secret, claim.UID, role, caPEM) {
+	if !clientCertificateSecretUsable(secret, claim.UID, role, caPEM, true) {
 		return postgres.Config{}, claimerrors.CertificateInvalid{Detail: "published credentials are unusable"}
 	}
 	cfg, err := dbcontroller.LoadProviderConfig(ctx, cli, provider, dbcontroller.OperatorNamespace(m.cfg))
@@ -438,6 +440,7 @@ func (m *Controller) cleanupAction(ctx context.Context, rr *odhtypes.Reconciliat
 }
 
 func (m *Controller) finishClientCertificateProvision(
+	ctx context.Context,
 	rr *odhtypes.ReconciliationRequest,
 	obj *infraApi.DatabaseClaim,
 	provider *infraApi.DatabaseProvider,
@@ -448,7 +451,7 @@ func (m *Controller) finishClientCertificateProvision(
 	}
 	reason, apply, terminal := clientCertificateOutcome(ensureErr)
 	if apply {
-		if err := m.addClientCertificate(rr, obj, provider); err != nil {
+		if err := m.addClientCertificate(ctx, rr, obj, provider); err != nil {
 			return err
 		}
 	}
@@ -456,13 +459,26 @@ func (m *Controller) finishClientCertificateProvision(
 }
 
 func (m *Controller) addClientCertificate(
+	ctx context.Context,
 	rr *odhtypes.ReconciliationRequest,
 	obj *infraApi.DatabaseClaim,
 	provider *infraApi.DatabaseProvider,
 ) error {
-	issuer, err := dbcontroller.ResolveClientCertificateIssuer(provider, dbcontroller.OperatorNamespace(m.cfg))
+	namespace := dbcontroller.OperatorNamespace(m.cfg)
+	issuer, err := dbcontroller.ResolveClientCertificateIssuer(provider, namespace)
 	if err != nil {
 		return nil
+	}
+	if provider.Spec.Type == infraApi.ProviderTypeInternal {
+		trust, ready, err := loadReadyInternalClientAuthConfig(ctx, rr.Client, provider, namespace)
+		if err != nil || !ready {
+			return err
+		}
+		issuer.CARevision = trust.Annotations[dbcontroller.InternalClientCARevisionAnnotation]
+		issuer.CAAttempt, err = dbcontroller.InternalClientCertificateAttempt(ctx, rr.Client, obj.UID, issuer, []byte(trust.Data[postgres.SecretKeyCA]))
+		if err != nil {
+			return fmt.Errorf("checking Internal client Certificate issuance attempt: %w", err)
+		}
 	}
 	cert := dbcontroller.DesiredClientCertificate(obj, issuer)
 	if cert == nil {
@@ -472,6 +488,24 @@ func (m *Controller) addClientCertificate(
 		return fmt.Errorf("adding client Certificate to resources: %w", err)
 	}
 	return nil
+}
+
+func loadReadyInternalClientAuthConfig(ctx context.Context, reader client.Reader, provider *infraApi.DatabaseProvider, namespace string) (*corev1.ConfigMap, bool, error) {
+	config, err := dbcontroller.LoadInternalClientAuthConfig(ctx, reader, provider, namespace)
+	if err != nil {
+		return nil, false, fmt.Errorf("reading Internal client CA configuration: %w", err)
+	}
+	if config == nil || config.Annotations[dbcontroller.InternalClientCARevisionAnnotation] == "" {
+		return nil, false, nil
+	}
+	// A provider's conditions can still reflect the previous CA while the
+	// new ConfigMap is already visible. Wait for the matching StatefulSet.
+	sts := &appsv1.StatefulSet{}
+	key := client.ObjectKey{Namespace: config.Namespace, Name: dbcontroller.InternalServiceName(provider.Name)}
+	if err := reader.Get(ctx, key, sts); err != nil {
+		return nil, false, client.IgnoreNotFound(err)
+	}
+	return config, pginstance.ClientAuthRolloutReady(sts, pginstance.ClientAuthFromConfigMap(config).ConfigHash), nil
 }
 
 func (m *Controller) stopClientCertificate(rr *odhtypes.ReconciliationRequest, err error) error {

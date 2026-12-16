@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -57,4 +58,12 @@ func ClientAuthFromConfigMap(config *corev1.ConfigMap) ClientAuth {
 	}
 	hash := sha256.Sum256([]byte(hba + ca))
 	return ClientAuth{ConfigMapName: config.Name, ConfigHash: fmt.Sprintf("%x", hash)}
+}
+
+func ClientAuthRolloutReady(sts *appsv1.StatefulSet, configHash string) bool {
+	return configHash != "" && sts.Spec.Template.Annotations[ClientAuthConfigHashAnnotation] == configHash &&
+		sts.Status.ObservedGeneration >= sts.Generation && sts.Status.UpdateRevision != "" &&
+		sts.Status.CurrentRevision == sts.Status.UpdateRevision &&
+		sts.Status.UpdatedReplicas == InternalPostgresReplicaCount &&
+		sts.Status.ReadyReplicas == InternalPostgresReplicaCount
 }

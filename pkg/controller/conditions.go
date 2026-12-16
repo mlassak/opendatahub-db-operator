@@ -39,6 +39,7 @@ const (
 	ReasonClientCertificatePostgresVersionUnknown     = "ClientCertificatePostgresVersionUnknown"
 	ReasonClientCertificatePostgresVersionUnsupported = "ClientCertificatePostgresVersionUnsupported"
 	ReasonClientAuthNotReady                          = "ClientAuthNotReady"
+	ReasonClientCARolloutPending                      = "ClientCARolloutPending"
 	ReasonClientCertificateIssuanceNotReady           = "ClientCertificateIssuanceNotReady"
 	ReasonClientCertificateLoginFailed                = "ClientCertificateLoginFailed"
 	ReasonClientCertificateTLSNotReady                = "ClientCertificateTLSNotReady"

@@ -299,7 +299,8 @@ func (p DatabaseProvisioner) publishClientCertificateCredentials(
 		err = p.verifyClientCertificateLogin(ctx, role, database, certPEM, keyPEM)
 	}
 	if err != nil {
-		if !clientCertificateSecretUsable(secret, p.Claim.UID, role, caPEM) {
+		internal := p.Provider.Spec.Type == infraApi.ProviderTypeInternal
+		if !clientCertificateSecretUsable(secret, p.Claim.UID, role, caPEM, internal) {
 			return err
 		}
 		certPEM = secret.Data[postgres.SecretKeyTLSCert]
@@ -376,13 +377,14 @@ func (p DatabaseProvisioner) certificateNotReady(ctx context.Context, issuer dbc
 	}
 }
 
-func clientCertificateSecretUsable(secret *corev1.Secret, claimUID types.UID, role string, caPEM []byte) bool {
+func clientCertificateSecretUsable(secret *corev1.Secret, claimUID types.UID, role string, caPEM []byte, internal bool) bool {
 	if secret == nil || secret.ResourceVersion == "" {
 		return false
 	}
 	cert, key := secret.Data[postgres.SecretKeyTLSCert], secret.Data[postgres.SecretKeyTLSKey]
-	if dbcontroller.ValidateClientCertificatePair(cert, key, role, caPEM) != nil {
-		return false
+	validate := dbcontroller.ValidateClientCertificatePair
+	if internal {
+		validate = dbcontroller.ValidateInternalClientCertificatePair
 	}
-	return dbcontroller.CredentialStampMatches(secret, claimUID, role)
+	return validate(cert, key, role, caPEM) == nil && dbcontroller.CredentialStampMatches(secret, claimUID, role)
 }

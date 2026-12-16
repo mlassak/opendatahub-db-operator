@@ -18,9 +18,19 @@ package databaseprovider
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"fmt"
+	"math/big"
 	"net"
+	"net/url"
 	"strconv"
 	"testing"
 	"time"
@@ -542,7 +552,7 @@ func TestInternalClientCAKeepsSigningKeyAndDetectsLoss(t *testing.T) {
 	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "an established issuer must not get a replacement signing key")
 }
 
-func TestInternalClientCAReconcilesIssuerWithProviderOwner(t *testing.T) {
+func TestReconcileInternalClientAuthRendersOwnedIssuerAndPublicTrust(t *testing.T) {
 	g := NewWithT(t)
 	ctx := t.Context()
 	provider := &infraApi.DatabaseProvider{
@@ -562,8 +572,11 @@ func TestInternalClientCAReconcilesIssuerWithProviderOwner(t *testing.T) {
 	ready := []any{map[string]any{"type": "Ready", "status": "True"}}
 	g.Expect(unstructured.SetNestedSlice(issuer.Object, ready, "status", "conditions")).To(Succeed())
 	cli := testClient(t, issuer)
-	_, err := ensureInternalClientCA(ctx, cli, secretKey, provider, false)
+	ca, err := ensureInternalClientCA(ctx, cli, secretKey, provider, false)
 	g.Expect(err).NotTo(HaveOccurred())
+	publicCA := string(ca.Data[corev1.TLSCertKey])
+	ca.Data[corev1.TLSCertKey] = append(ca.Data[corev1.TLSCertKey], ca.Data[corev1.TLSPrivateKeyKey]...)
+	g.Expect(cli.Update(ctx, ca)).To(Succeed())
 
 	controller := NewController(cfg)
 	rr := testRequest(t, cli, provider)
@@ -574,6 +587,13 @@ func TestInternalClientCAReconcilesIssuerWithProviderOwner(t *testing.T) {
 	g.Expect(desired.GroupVersionKind()).To(Equal(gvk.CertManagerIssuer))
 	g.Expect(client.ObjectKeyFromObject(desired)).To(Equal(issuerKey))
 	g.Expect(metav1.IsControlledBy(desired, provider)).To(BeTrue())
+	trust := &rr.Resources[1]
+	g.Expect(trust.GetKind()).To(Equal("ConfigMap"))
+	publishedCA, _, err := unstructured.NestedString(trust.Object, "data", postgres.SecretKeyCA)
+	g.Expect(err).NotTo(HaveOccurred())
+	if publishedCA != publicCA {
+		t.Fatal("the trust ConfigMap must contain only the CA certificate")
+	}
 
 	g.Expect(cli.Get(ctx, issuerKey, issuer)).To(Succeed())
 	issuer.SetOwnerReferences(desired.GetOwnerReferences())
@@ -584,15 +604,19 @@ func TestInternalClientCAReconcilesIssuerWithProviderOwner(t *testing.T) {
 }
 
 func TestAddInternalResourcesRendersStatefulSetWhenClientCAIsUnavailable(t *testing.T) {
+	const missingSignerMessage = "Restore the Internal client CA signing Secret"
 	for _, tc := range []struct {
-		name         string
-		appliedTrust bool
-		invalidCA    bool
-		blocker      string
+		name           string
+		appliedTrust   bool
+		caYearOffset   int
+		invalidCA      bool
+		blocker        string
+		wantLoginReady bool
 	}{
-		{name: "signing Secret and Issuer lost", appliedTrust: true, blocker: "Restore the Internal client CA signing Secret"},
-		{name: "invalid signing Secret", appliedTrust: true, invalidCA: true, blocker: "matching private key"},
-		{name: "no public trust remains", blocker: "Restore the Internal client CA signing Secret"},
+		{name: "signing Secret and Issuer lost", appliedTrust: true, blocker: missingSignerMessage, wantLoginReady: true},
+		{name: "invalid signing Secret", appliedTrust: true, invalidCA: true, blocker: "matching private key", wantLoginReady: true},
+		{name: "expired applied trust", appliedTrust: true, caYearOffset: -11, blocker: missingSignerMessage},
+		{name: "no public trust remains", blocker: missingSignerMessage},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
@@ -611,7 +635,7 @@ func TestAddInternalResourcesRendersStatefulSetWhenClientCAIsUnavailable(t *test
 			cfg := &moduleconfig.Config{OperatorNamespace: "operator-system"}
 			issuerKey := client.ObjectKey{Namespace: cfg.OperatorNamespace, Name: "internal-client-ca"}
 			secretKey := client.ObjectKey{Namespace: issuerKey.Namespace, Name: issuerKey.Name + "-key"}
-			ca, err := newInternalClientCA(secretKey, time.Now())
+			ca, err := newInternalClientCA(secretKey, time.Now().AddDate(tc.caYearOffset, 0, 0))
 			g.Expect(err).NotTo(HaveOccurred())
 			const trustName = "internal-client-auth"
 			cli := testClient(t)
@@ -660,9 +684,149 @@ func TestAddInternalResourcesRendersStatefulSetWhenClientCAIsUnavailable(t *test
 			g.Expect(issuance).NotTo(BeNil())
 			g.Expect(issuance.Status).To(Equal(metav1.ConditionFalse))
 			g.Expect(issuance.Message).To(ContainSubstring(tc.blocker))
-			g.Expect(conditions.IsStatusConditionTrue(provider, dbcontroller.ConditionClientAuthReady)).To(Equal(tc.appliedTrust))
+			g.Expect(conditions.IsStatusConditionTrue(provider, dbcontroller.ConditionClientAuthReady)).To(Equal(tc.wantLoginReady))
 		})
 	}
+}
+
+func TestInternalClientCARevisionWhenRebuildingTrust(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		corruptedTrust bool
+	}{
+		{name: "missing trust ConfigMap"},
+		{name: "invalid trust with a stale revision", corruptedTrust: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			provider := &infraApi.DatabaseProvider{
+				ObjectMeta: metav1.ObjectMeta{Name: "internal", UID: "rotating-provider"},
+				Spec: infraApi.DatabaseProviderSpec{Type: infraApi.ProviderTypeInternal, Internal: &infraApi.InternalProviderSpec{
+					TLS: &infraApi.InternalProviderTLSSpec{}, ClientAuth: &infraApi.InternalProviderClientAuthSpec{},
+				}},
+			}
+			cfg := &moduleconfig.Config{OperatorNamespace: "operator-system"}
+			issuerKey := client.ObjectKey{Namespace: cfg.OperatorNamespace, Name: dbcontroller.InternalClientCAIssuerName(provider.Name)}
+			signingKey := client.ObjectKey{Namespace: issuerKey.Namespace, Name: issuerKey.Name + "-key"}
+			issuer := desiredClientCAIssuer(issuerKey, signingKey.Name)
+			cli := testClient(t, issuer)
+			ca, err := ensureInternalClientCA(ctx, cli, signingKey, provider, false)
+			g.Expect(err).NotTo(HaveOccurred())
+			if tc.corruptedTrust {
+				trust, _ := pginstance.ClientAuthConfig(cfg.OperatorNamespace, dbcontroller.InternalClientAuthConfigMapName(provider.Name), []byte("malformed"))
+				trust.Annotations = map[string]string{dbcontroller.InternalClientCARevisionAnnotation: "previous"}
+				g.Expect(controllerutil.SetControllerReference(provider, trust, cli.Scheme())).To(Succeed())
+				g.Expect(cli.Create(ctx, trust)).To(Succeed())
+			}
+
+			rr := testRequest(t, cli, provider)
+			_, err = NewController(cfg).reconcileInternalClientAuth(ctx, rr, provider)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(rr.Resources).To(HaveLen(2))
+			trust := rr.Resources[1]
+			block, _ := pem.Decode(ca.Data[postgres.SecretKeyTLSCert])
+			g.Expect(block).NotTo(BeNil())
+			g.Expect(trust.GetAnnotations()).To(HaveKeyWithValue(dbcontroller.InternalClientCARevisionAnnotation,
+				fmt.Sprintf("%x", sha256.Sum256(block.Bytes))))
+		})
+	}
+}
+
+func TestInternalClientCARotationWaitsForPublishedCredentials(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	provider := &infraApi.DatabaseProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "internal", UID: "rotating-provider"},
+		Spec: infraApi.DatabaseProviderSpec{Type: infraApi.ProviderTypeInternal, Internal: &infraApi.InternalProviderSpec{
+			TLS: &infraApi.InternalProviderTLSSpec{}, ClientAuth: &infraApi.InternalProviderClientAuthSpec{},
+		}},
+	}
+	claim := &infraApi.DatabaseClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "consumer", Name: "analytics", UID: "rotating-claim"},
+		Spec:       infraApi.DatabaseClaimSpec{Auth: &infraApi.DatabaseClaimAuthSpec{Method: infraApi.DatabaseClaimAuthClientCertificate}},
+		Status:     infraApi.DatabaseClaimStatus{Provider: provider.Name},
+	}
+	cfg := &moduleconfig.Config{OperatorNamespace: "operator-system"}
+	issuerKey := client.ObjectKey{Namespace: cfg.OperatorNamespace, Name: dbcontroller.InternalClientCAIssuerName(provider.Name)}
+	secretKey := client.ObjectKey{Namespace: issuerKey.Namespace, Name: issuerKey.Name + "-key"}
+	oldCA, err := newInternalClientCA(secretKey, time.Now().AddDate(-11, 0, 0))
+	g.Expect(err).NotTo(HaveOccurred())
+	replacement, err := newInternalClientCA(secretKey, time.Now())
+	g.Expect(err).NotTo(HaveOccurred())
+	configName := dbcontroller.InternalClientAuthConfigMapName(provider.Name)
+	trust, _ := pginstance.ClientAuthConfig(issuerKey.Namespace, configName, oldCA.Data[corev1.TLSCertKey])
+	cli := testClient(t, claim)
+	for _, obj := range []client.Object{replacement, trust} {
+		g.Expect(controllerutil.SetControllerReference(provider, obj, cli.Scheme())).To(Succeed())
+		g.Expect(cli.Create(ctx, obj)).To(Succeed())
+	}
+	credentials := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Namespace: claim.Namespace, Name: dbcontroller.SecretNameForDatabaseClaim(claim),
+	}}
+	g.Expect(controllerutil.SetControllerReference(claim, credentials, cli.Scheme())).To(Succeed())
+	writeRotationTestPair(t, credentials, claim, oldCA, "")
+	g.Expect(cli.Create(ctx, credentials)).To(Succeed())
+
+	m := NewController(cfg)
+	reconcile := func() *corev1.ConfigMap {
+		rr := testRequest(t, cli, provider)
+		_, err := m.reconcileInternalClientAuth(ctx, rr, provider)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(rr.Resources).To(HaveLen(2))
+		desired := &corev1.ConfigMap{}
+		g.Expect(runtime.DefaultUnstructuredConverter.FromUnstructured(rr.Resources[1].Object, desired)).To(Succeed())
+		return desired
+	}
+	staged := reconcile()
+	stagedPEM := string(replacement.Data[corev1.TLSCertKey]) + string(oldCA.Data[corev1.TLSCertKey])
+	revision := staged.Annotations[dbcontroller.InternalClientCARevisionAnnotation]
+	g.Expect(revision).NotTo(BeEmpty())
+	g.Expect(staged.Data[postgres.SecretKeyCA]).To(Equal(stagedPEM))
+	trust.Data, trust.Annotations = staged.Data, staged.Annotations
+	g.Expect(cli.Update(ctx, trust)).To(Succeed())
+	g.Expect(reconcile().Data[postgres.SecretKeyCA]).To(Equal(stagedPEM))
+
+	writeRotationTestPair(t, credentials, claim, replacement, "")
+	g.Expect(cli.Update(ctx, credentials)).To(Succeed())
+	g.Expect(reconcile().Data[postgres.SecretKeyCA]).To(Equal(stagedPEM), "require proof that the replacement Certificate was issued")
+
+	writeRotationTestPair(t, credentials, claim, replacement, revision)
+	g.Expect(cli.Update(ctx, credentials)).To(Succeed())
+	retired := reconcile()
+	g.Expect(retired.Data[postgres.SecretKeyCA]).To(Equal(string(replacement.Data[corev1.TLSCertKey])))
+	g.Expect(retired.Annotations).To(HaveKeyWithValue(dbcontroller.InternalClientCARevisionAnnotation, revision))
+}
+
+func writeRotationTestPair(t *testing.T, secret *corev1.Secret, claim *infraApi.DatabaseClaim, ca *corev1.Secret, revision string) {
+	t.Helper()
+	g := NewWithT(t)
+	signer, err := tls.X509KeyPair(ca.Data[corev1.TLSCertKey], ca.Data[corev1.TLSPrivateKeyKey])
+	g.Expect(err).NotTo(HaveOccurred())
+	root, err := x509.ParseCertificate(signer.Certificate[0])
+	g.Expect(err).NotTo(HaveOccurred())
+	role := dbcontroller.RoleNameForDatabaseClaim(claim)
+	now := time.Now()
+	leaf := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: role},
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	if revision != "" {
+		uri, err := url.Parse("urn:opendatahub:client-ca:" + revision)
+		g.Expect(err).NotTo(HaveOccurred())
+		leaf.URIs = []*url.URL{uri}
+	}
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	g.Expect(err).NotTo(HaveOccurred())
+	der, err := x509.CreateCertificate(rand.Reader, leaf, root, &leafKey.PublicKey, signer.PrivateKey)
+	g.Expect(err).NotTo(HaveOccurred())
+	cert := pem.EncodeToMemory(&pem.Block{Type: certPEMBlockType, Bytes: der})
+	keyDER, err := x509.MarshalPKCS8PrivateKey(leafKey)
+	g.Expect(err).NotTo(HaveOccurred())
+	key := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	cfg := postgres.Config{Host: "postgres.example.test", Port: postgres.DefaultPort, SSLRootCert: string(ca.Data[corev1.TLSCertKey])}
+	g.Expect(dbcontroller.ApplyClientCertificateCredentials(secret, cfg, role, cert, key, "analytics", claim.UID)).To(Succeed())
 }
 
 func TestClientAuthRolloutReadiness(t *testing.T) {
@@ -692,7 +856,7 @@ func TestClientAuthRolloutReadiness(t *testing.T) {
 				},
 			}
 			tc.mutate(sts)
-			NewWithT(t).Expect(clientAuthRolloutReady(sts, "new-config")).To(Equal(tc.ready))
+			NewWithT(t).Expect(pginstance.ClientAuthRolloutReady(sts, "new-config")).To(Equal(tc.ready))
 		})
 	}
 }
@@ -853,12 +1017,16 @@ func TestReconcileInternalActionReportsMissingCertManager(t *testing.T) {
 
 func TestInternalClientAuthReadinessWithoutCertManager(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		rolledOut bool
-		want      metav1.ConditionStatus
+		name         string
+		rolledOut    bool
+		caYearOffset int
+		want         metav1.ConditionStatus
+		message      string
 	}{
-		{name: "deployed public trust", rolledOut: true, want: metav1.ConditionTrue},
-		{name: "public trust rollout pending", want: metav1.ConditionFalse},
+		{name: "deployed public trust", rolledOut: true, want: metav1.ConditionTrue, message: "ready for client certificate logins"},
+		{name: "public trust rollout pending", want: metav1.ConditionFalse, message: "Waiting for PostgreSQL"},
+		{name: "deployed public trust expired", rolledOut: true, caYearOffset: -11, want: metav1.ConditionFalse, message: "outside its validity period"},
+		{name: "deployed public trust not yet valid", rolledOut: true, caYearOffset: 1, want: metav1.ConditionFalse, message: "outside its validity period"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
@@ -873,7 +1041,7 @@ func TestInternalClientAuthReadinessWithoutCertManager(t *testing.T) {
 					},
 				},
 			}
-			ca, err := newInternalClientCA(client.ObjectKey{Name: "client-ca"}, time.Now())
+			ca, err := newInternalClientCA(client.ObjectKey{Name: "client-ca"}, time.Now().AddDate(tc.caYearOffset, 0, 0))
 			g.Expect(err).NotTo(HaveOccurred())
 			bundle, trust := pginstance.ClientAuthConfig(provider.Spec.Internal.Namespace, "internal-client-auth", ca.Data[corev1.TLSCertKey])
 			sts := &appsv1.StatefulSet{
@@ -901,6 +1069,7 @@ func TestInternalClientAuthReadinessWithoutCertManager(t *testing.T) {
 			g.Expect(login).NotTo(BeNil())
 			g.Expect(login.ObservedGeneration).To(Equal(provider.Generation))
 			g.Expect(login.Status).To(Equal(tc.want))
+			g.Expect(login.Message).To(ContainSubstring(tc.message))
 			issuance := conditions.FindStatusCondition(provider, dbcontroller.ConditionClientCertificateIssuanceReady)
 			g.Expect(issuance).NotTo(BeNil())
 			g.Expect(issuance.Status).To(Equal(metav1.ConditionFalse))
@@ -947,8 +1116,10 @@ func TestInternalClientAuthReadinessWhenVersionQueryFails(t *testing.T) {
 				PostgresClientFactory: func(_ context.Context, _ postgres.Config) (postgres.Client, error) { return pg, nil },
 			}}
 			rr := testRequest(t, testClient(t, sts, adminSecret), provider)
+			now := time.Now()
 			rr.Extensions = map[string]any{clientAuthStateKey: internalClientAuthState{
 				config: pginstance.ClientAuth{ConfigHash: configHash},
+				cas:    []*x509.Certificate{{NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour)}},
 			}}
 			g.Expect(m.internalReadinessAction(t.Context(), rr)).To(Succeed())
 			g.Expect(conditions.IsStatusConditionTrue(provider, ConditionReachable)).To(BeTrue())

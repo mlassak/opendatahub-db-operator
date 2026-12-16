@@ -21,9 +21,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"fmt"
 	"maps"
 	"math/big"
 	"testing"
@@ -32,6 +34,7 @@ import (
 	. "github.com/onsi/gomega"
 	fwapi "github.com/opendatahub-io/odh-platform-utilities/framework/api"
 	"github.com/opendatahub-io/odh-platform-utilities/framework/controller/conditions"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -50,6 +53,8 @@ import (
 	resourcelabels "github.com/opendatahub-io/opendatahub-db-operator/pkg/resources/labels"
 )
 
+const certificatePEMType = "CERTIFICATE"
+
 func TestClientCertificateClaim_PublishesPairWhenIssuanceSecretAppears(t *testing.T) {
 	ctx, cli := startDatabaseClaimEnv(t,
 		certManagerCRD("issuers", "Issuer"),
@@ -57,7 +62,7 @@ func TestClientCertificateClaim_PublishesPairWhenIssuanceSecretAppears(t *testin
 	)
 	g := NewWithT(t)
 
-	serverCA, _ := clientCertForRole(t, "test-ca")
+	serverCA := clientCertForRole(t, "test-ca")
 
 	const (
 		operatorNS = moduleconfig.DefaultOperatorNS
@@ -196,7 +201,7 @@ func TestClientCertificateClaim_MissingIssuerIsDiagnosable(t *testing.T) {
 	)
 	g := NewWithT(t)
 
-	serverCA, _ := clientCertForRole(t, "test-ca")
+	serverCA := clientCertForRole(t, "test-ca")
 
 	const (
 		operatorNS = moduleconfig.DefaultOperatorNS
@@ -353,7 +358,7 @@ func TestClientCertificateClaim_InternalWaitsForClientAuthReadiness(t *testing.T
 	)
 	g := NewWithT(t)
 
-	serverCA, _ := clientCertForRole(t, "test-ca")
+	serverCA := clientCertForRole(t, "test-ca")
 	clientCAPEM, clientCAKey := clientCA(t)
 
 	const (
@@ -413,11 +418,44 @@ func TestClientCertificateClaim_InternalWaitsForClientAuthReadiness(t *testing.T
 		},
 	}
 	g.Expect(cli.Create(ctx, dbProvider)).To(Succeed())
-	publicTrust, _ := pginstance.ClientAuthConfig(
+	publicTrust, clientAuth := pginstance.ClientAuthConfig(
 		providerNS, dbcontroller.InternalClientAuthConfigMapName(provider), clientCAPEM,
 	)
+	ca, _ := pem.Decode(clientCAPEM)
+	g.Expect(ca).NotTo(BeNil())
+	caRevision := fmt.Sprintf("%x", sha256.Sum256(ca.Bytes))
+	publicTrust.Annotations = map[string]string{dbcontroller.InternalClientCARevisionAnnotation: caRevision}
 	g.Expect(controllerutil.SetControllerReference(dbProvider, publicTrust, cli.Scheme())).To(Succeed())
 	g.Expect(cli.Create(ctx, publicTrust)).To(Succeed())
+	// Envtest has no StatefulSet controller to report the completed rollout.
+	serviceName := dbcontroller.InternalServiceName(provider)
+	podLabels := map[string]string{"app": serviceName}
+	statefulSet := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: serviceName, Namespace: providerNS},
+		Spec: appsv1.StatefulSetSpec{
+			ServiceName: serviceName,
+			Replicas:    new(pginstance.InternalPostgresReplicaCount),
+			Selector:    &metav1.LabelSelector{MatchLabels: podLabels},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Labels:      podLabels,
+					Annotations: map[string]string{pginstance.ClientAuthConfigHashAnnotation: clientAuth.ConfigHash},
+				},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "postgresql", Image: "postgres:16"}}},
+			},
+		},
+	}
+	g.Expect(cli.Create(ctx, statefulSet)).To(Succeed())
+	statefulSet.Status = appsv1.StatefulSetStatus{
+		ObservedGeneration: statefulSet.Generation,
+		CurrentRevision:    "client-auth-ready",
+		UpdateRevision:     "client-auth-ready",
+		Replicas:           pginstance.InternalPostgresReplicaCount,
+		CurrentReplicas:    pginstance.InternalPostgresReplicaCount,
+		UpdatedReplicas:    pginstance.InternalPostgresReplicaCount,
+		ReadyReplicas:      pginstance.InternalPostgresReplicaCount,
+	}
+	g.Expect(cli.Status().Update(ctx, statefulSet)).To(Succeed())
 	dbProvider.Status.Conditions = []fwapi.Condition{{
 		Type:               "Reachable",
 		Status:             metav1.ConditionTrue,
@@ -573,11 +611,14 @@ func TestClientCertificateClaim_InternalWaitsForClientAuthReadiness(t *testing.T
 		g.Expect(apierrors.IsNotFound(cli.Get(ctx, newCertificateKey, issued))).To(BeTrue())
 	}).Should(Succeed(), "a new claim should wait for version verification before requesting a Certificate")
 	setClientAuthStatus(metav1.ConditionTrue, "Synthetic", metav1.ConditionTrue)
-	g.Eventually(func() error {
-		return cli.Get(ctx, newCertificateKey, issued)
+	g.Eventually(func(g Gomega) {
+		g.Expect(cli.Get(ctx, newCertificateKey, issued)).To(Succeed())
+		uris, _, err := unstructured.NestedStringSlice(issued.Object, "spec", "uris")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(uris).To(ContainElement("urn:opendatahub:client-ca:" + caRevision))
 	}).Should(Succeed(), "new issuance should resume after the provider verifies the server version")
 
-	rotatedCA, _ := clientCertForRole(t, "rotated-server-ca")
+	rotatedCA := clientCertForRole(t, "rotated-server-ca")
 	adminSecret.Data[postgres.SecretKeyCA] = rotatedCA
 	g.Expect(cli.Update(ctx, adminSecret)).To(Succeed())
 	wantData[postgres.SecretKeyCA] = rotatedCA
@@ -621,7 +662,7 @@ func certManagerCRD(plural, kind string) *apiextensionsv1.CustomResourceDefiniti
 	}
 }
 
-func clientCertForRole(t *testing.T, role string) (certPEM, keyPEM []byte) {
+func clientCertForRole(t *testing.T, role string) []byte {
 	t.Helper()
 	g := NewWithT(t)
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -636,8 +677,7 @@ func clientCertForRole(t *testing.T, role string) (certPEM, keyPEM []byte) {
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	g.Expect(err).NotTo(HaveOccurred())
-	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	return certPEM, encodeECPrivateKey(t, key)
+	return pem.EncodeToMemory(&pem.Block{Type: certificatePEMType, Bytes: der})
 }
 
 func clientCA(t *testing.T) (certPEM []byte, key *ecdsa.PrivateKey) {
@@ -656,7 +696,7 @@ func clientCA(t *testing.T) (certPEM []byte, key *ecdsa.PrivateKey) {
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	g.Expect(err).NotTo(HaveOccurred())
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), key
+	return pem.EncodeToMemory(&pem.Block{Type: certificatePEMType, Bytes: der}), key
 }
 
 func leafSignedBy(t *testing.T, role string, caCertPEM []byte, caKey *ecdsa.PrivateKey) (certPEM, keyPEM []byte) {
@@ -678,7 +718,7 @@ func leafSignedBy(t *testing.T, role string, caCertPEM []byte, caKey *ecdsa.Priv
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
 	g.Expect(err).NotTo(HaveOccurred())
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), encodeECPrivateKey(t, key)
+	return pem.EncodeToMemory(&pem.Block{Type: certificatePEMType, Bytes: der}), encodeECPrivateKey(t, key)
 }
 
 func encodeECPrivateKey(t *testing.T, key *ecdsa.PrivateKey) []byte {

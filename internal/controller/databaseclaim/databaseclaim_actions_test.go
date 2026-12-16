@@ -30,6 +30,7 @@ import (
 	odherrors "github.com/opendatahub-io/odh-platform-utilities/framework/controller/actions/errors"
 	"github.com/opendatahub-io/odh-platform-utilities/framework/controller/conditions"
 	odhtypes "github.com/opendatahub-io/odh-platform-utilities/framework/controller/types"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -51,6 +52,7 @@ import (
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/controller/claimerrors"
 	dbmetrics "github.com/opendatahub-io/opendatahub-db-operator/pkg/metrics"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/postgres"
+	pginstance "github.com/opendatahub-io/opendatahub-db-operator/pkg/postgres/instance"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/resources/gvk"
 	secretvalue "github.com/opendatahub-io/opendatahub-db-operator/pkg/secret"
 )
@@ -481,7 +483,7 @@ func TestFinishClientCertificateProvision_PostgreSQLBefore16(t *testing.T) {
 		cfg: &moduleconfig.Config{OperatorNamespace: "odh-db-operator-system"},
 	}}
 
-	err := m.finishClientCertificateProvision(rr, claim, provider, claimerrors.ClientCertificatePostgresVersionUnsupported{
+	err := m.finishClientCertificateProvision(t.Context(), rr, claim, provider, claimerrors.ClientCertificatePostgresVersionUnsupported{
 		Version: "15.4",
 		Minimum: postgres.ClientCertificateGroupMinMajor,
 	})
@@ -496,6 +498,54 @@ func TestFinishClientCertificateProvision_PostgreSQLBefore16(t *testing.T) {
 	g.Expect(provisioned.Reason).To(Equal(dbcontroller.ReasonClientCertificatePostgresVersionUnsupported))
 	g.Expect(provisioned.Message).To(ContainSubstring("PostgreSQL 16 or newer"))
 	g.Expect(provisioned.Message).To(ContainSubstring("15.4"))
+}
+
+func TestAddClientCertificateWaitsForInternalCARollout(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	provider := &infraApi.DatabaseProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "internal", UID: "provider-uid"},
+		Spec: infraApi.DatabaseProviderSpec{Type: infraApi.ProviderTypeInternal, Internal: &infraApi.InternalProviderSpec{
+			TLS: &infraApi.InternalProviderTLSSpec{}, ClientAuth: &infraApi.InternalProviderClientAuthSpec{},
+		}},
+	}
+	claim := &infraApi.DatabaseClaim{ObjectMeta: metav1.ObjectMeta{Name: "analytics", Namespace: "app", UID: "claim-uid"}}
+	cfg := &moduleconfig.Config{OperatorNamespace: "odh-db-operator-system"}
+	trust, config := pginstance.ClientAuthConfig(cfg.OperatorNamespace, dbcontroller.InternalClientAuthConfigMapName(provider.Name), []byte("new CA"))
+	trust.Annotations = map[string]string{dbcontroller.InternalClientCARevisionAnnotation: "new-ca"}
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: provider.Name, Namespace: trust.Namespace, Generation: 2},
+		Status: appsv1.StatefulSetStatus{
+			ObservedGeneration: 1, CurrentRevision: "previous", UpdateRevision: "previous", UpdatedReplicas: 1, ReadyReplicas: 1,
+		},
+	}
+	sts.Spec.Template.Annotations = map[string]string{pginstance.ClientAuthConfigHashAnnotation: config.ConfigHash}
+	scheme := claimTestScheme(t)
+	g.Expect(appsv1.AddToScheme(scheme)).To(Succeed())
+	g.Expect(controllerutil.SetControllerReference(provider, trust, scheme)).To(Succeed())
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(trust, sts).WithStatusSubresource(sts).Build()
+	m := NewController(cfg)
+	rr := claimTestRequest(t, cli, claim)
+	g.Expect(m.addClientCertificate(ctx, rr, claim, provider)).To(Succeed())
+	g.Expect(rr.Resources).To(BeEmpty(), "wait for PostgreSQL to load the replacement trust")
+
+	g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(sts), sts)).To(Succeed())
+	sts.Status.ObservedGeneration = sts.Generation
+	sts.Status.CurrentRevision = "deployed"
+	sts.Status.UpdateRevision = "deployed"
+	g.Expect(cli.Status().Update(ctx, sts)).To(Succeed())
+	g.Expect(m.addClientCertificate(ctx, rr, claim, provider)).To(Succeed())
+	g.Expect(rr.Resources).To(HaveLen(1))
+	cert := rr.Resources[0]
+	g.Expect(cert.GetName()).To(Equal(dbcontroller.ClientCertificateName(claim.UID)))
+	uris, _, err := unstructured.NestedStringSlice(cert.Object, "spec", "uris")
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(uris).To(ConsistOf("urn:opendatahub:databaseclaim:claim-uid", "urn:opendatahub:client-ca:new-ca"))
+
+	g.Expect(cli.Delete(ctx, trust)).To(Succeed())
+	rr = claimTestRequest(t, cli, claim)
+	g.Expect(m.addClientCertificate(ctx, rr, claim, provider)).To(Succeed())
+	g.Expect(rr.Resources).To(BeEmpty(), "wait for the provider to rebuild the trust before changing the Certificate")
 }
 
 func TestStopClientCertificate_ReportsUnclassifiedError(t *testing.T) {

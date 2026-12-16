@@ -17,10 +17,12 @@ limitations under the License.
 package databaseprovider
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -28,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"time"
 
 	fwapi "github.com/opendatahub-io/odh-platform-utilities/framework/api"
@@ -47,32 +50,32 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 const (
+	certPEMBlockType         = "CERTIFICATE"
 	clientAuthStateKey       = "databaseprovider.clientAuth"
 	clientAuthVersionPending = "Waiting to verify the PostgreSQL server version"
 )
 
 type internalClientAuthState struct {
-	config   pginstance.ClientAuth
-	blocker  string
-	caExpiry time.Time
+	config     pginstance.ClientAuth
+	cas        []*x509.Certificate
+	caRevision string
+	blocker    string
 }
 
 func (m *Controller) reconcileInternalClientAuth(ctx context.Context, rr *odhtypes.ReconciliationRequest, provider *infraApi.DatabaseProvider) (internalClientAuthState, error) {
-	state := internalClientAuthState{}
 	if !internalTLSEnabled(provider) {
-		state.blocker = "Enable spec.internal.tls to configure PostgreSQL client authentication"
-		return state, nil
+		return internalClientAuthState{blocker: "Enable spec.internal.tls to configure PostgreSQL client authentication"}, nil
 	}
 
 	namespace := dbcontroller.OperatorNamespace(m.cfg)
-	applied, trustEstablished, err := loadAppliedClientAuth(ctx, rr.Client, provider, namespace)
+	state, trustEstablished, err := loadAppliedClientAuth(ctx, rr.Client, provider, namespace)
 	if err != nil {
 		return state, err
 	}
-	state.config = applied
 
 	issuerName := dbcontroller.InternalClientCAIssuerName(provider.Name)
 	secretKey := client.ObjectKey{Namespace: namespace, Name: issuerName + "-key"}
@@ -97,14 +100,18 @@ func (m *Controller) reconcileInternalClientAuth(ctx context.Context, rr *odhtyp
 		state.blocker = fmt.Sprintf("Internal client CA signing Secret %s is not owned by this provider", secretKey)
 		return state, nil
 	}
-	state.caExpiry, err = validateInternalClientCA(ca, time.Now())
+	root, err := validateInternalClientCA(ca, time.Now())
 	if err != nil {
 		state.blocker = fmt.Sprintf("Internal client CA signing Secret %s: %s", secretKey, err)
 		return state, nil
 	}
 
+	revision := fmt.Sprintf("%x", sha256.Sum256(root.Raw))
+	cas := desiredInternalClientCAs(ctx, rr.Client, provider, state, root, revision)
+	publicCA := encodeClientCAs(cas)
 	config, clientAuth := pginstance.ClientAuthConfig(dbcontroller.InternalNamespace(provider, namespace),
-		dbcontroller.InternalClientAuthConfigMapName(provider.Name), ca.Data[corev1.TLSCertKey])
+		dbcontroller.InternalClientAuthConfigMapName(provider.Name), publicCA)
+	config.Annotations = map[string]string{dbcontroller.InternalClientCARevisionAnnotation: revision}
 	desiredIssuer := desiredClientCAIssuer(issuerKey, secretKey.Name)
 	if err := controllerutil.SetControllerReference(provider, desiredIssuer, rr.Client.Scheme()); err != nil {
 		return state, fmt.Errorf("setting Internal client CA Issuer owner: %w", err)
@@ -113,21 +120,102 @@ func (m *Controller) reconcileInternalClientAuth(ctx context.Context, rr *odhtyp
 		return state, fmt.Errorf("adding Internal client authentication resources: %w", err)
 	}
 	state.config = clientAuth
+	state.cas = cas
+	state.caRevision = revision
 	if !clientCAIssuerReady(issuer, secretKey.Name, provider) {
 		state.blocker = fmt.Sprintf("Waiting for cert-manager Issuer %s to be Ready", issuerKey)
 	}
 	return state, nil
 }
 
-func loadAppliedClientAuth(ctx context.Context, reader client.Reader, provider *infraApi.DatabaseProvider, operatorNamespace string) (pginstance.ClientAuth, bool, error) {
+func loadAppliedClientAuth(ctx context.Context, reader client.Reader, provider *infraApi.DatabaseProvider, operatorNamespace string) (internalClientAuthState, bool, error) {
 	applied, err := dbcontroller.LoadInternalClientAuthConfig(ctx, reader, provider, operatorNamespace)
 	if err != nil {
-		return pginstance.ClientAuth{}, false, fmt.Errorf("reading applied Internal client authentication config: %w", err)
+		return internalClientAuthState{}, false, fmt.Errorf("reading applied Internal client authentication config: %w", err)
 	}
-	if applied != nil && x509.NewCertPool().AppendCertsFromPEM([]byte(applied.Data[postgres.SecretKeyCA])) {
-		return pginstance.ClientAuthFromConfigMap(applied), true, nil
+	if applied == nil {
+		return internalClientAuthState{}, false, nil
 	}
-	return pginstance.ClientAuth{}, applied != nil, nil
+	state := internalClientAuthState{caRevision: applied.Annotations[dbcontroller.InternalClientCARevisionAnnotation]}
+	for bundle := []byte(applied.Data[postgres.SecretKeyCA]); len(bundle) > 0; {
+		var block *pem.Block
+		block, bundle = pem.Decode(bundle)
+		if block == nil {
+			break
+		}
+		if block.Type != certPEMBlockType || len(block.Headers) != 0 {
+			continue
+		}
+		root, err := x509.ParseCertificate(block.Bytes)
+		if err == nil {
+			state.cas = append(state.cas, root)
+		}
+	}
+	if len(state.cas) > 0 {
+		state.config = pginstance.ClientAuthFromConfigMap(applied)
+	}
+	return state, true, nil
+}
+
+func desiredInternalClientCAs(ctx context.Context, cli client.Client, provider *infraApi.DatabaseProvider, applied internalClientAuthState,
+	root *x509.Certificate, revision string,
+) []*x509.Certificate {
+	cas := []*x509.Certificate{root}
+	if len(applied.cas) > 1 && root.Equal(applied.cas[0]) {
+		migrated, err := internalClientClaimsUseCA(ctx, cli, provider, root, revision)
+		if err != nil {
+			log.FromContext(ctx).Error(err, "Checking claim certificates before retiring previous Internal client CAs")
+		}
+		if migrated {
+			return cas
+		}
+	}
+	for _, previous := range applied.cas {
+		if !root.Equal(previous) {
+			cas = append(cas, previous)
+		}
+	}
+	return cas
+}
+
+func encodeClientCAs(cas []*x509.Certificate) []byte {
+	var bundle bytes.Buffer
+	for _, ca := range cas {
+		bundle.Write(pem.EncodeToMemory(&pem.Block{Type: certPEMBlockType, Bytes: ca.Raw}))
+	}
+	return bundle.Bytes()
+}
+
+func internalClientClaimsUseCA(ctx context.Context, cli client.Client, provider *infraApi.DatabaseProvider, root *x509.Certificate, revision string) (bool, error) {
+	claims := &infraApi.DatabaseClaimList{}
+	if err := cli.List(ctx, claims); err != nil {
+		return false, fmt.Errorf("listing database claims: %w", err)
+	}
+	caPEM := encodeClientCAs([]*x509.Certificate{root})
+	for i := range claims.Items {
+		claim := &claims.Items[i]
+		if claim.Status.Provider != provider.Name || dbcontroller.EffectiveAuthMethod(claim) != infraApi.DatabaseClaimAuthClientCertificate {
+			continue
+		}
+		secret := &corev1.Secret{}
+		key := client.ObjectKey{Namespace: claim.Namespace, Name: dbcontroller.SecretNameForDatabaseClaim(claim)}
+		if err := cli.Get(ctx, key, secret); err != nil {
+			if apierrors.IsNotFound(err) && claim.Status.Connection.SecretRef.Name == "" {
+				continue
+			}
+			return false, client.IgnoreNotFound(err)
+		}
+		role := dbcontroller.RoleNameForDatabaseClaim(claim)
+		if dbcontroller.RejectForeignCredentialsSecret(secret, claim.UID, role) != nil && claim.Status.Connection.SecretRef.Name == "" {
+			continue
+		}
+		certPEM, keyPEM := secret.Data[postgres.SecretKeyTLSCert], secret.Data[postgres.SecretKeyTLSKey]
+		if !dbcontroller.CredentialStampMatches(secret, claim.UID, role) || !dbcontroller.ClientCertificateHasCARevision(certPEM, revision) ||
+			dbcontroller.ValidateClientCertificatePair(certPEM, keyPEM, role, caPEM) != nil {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func ensureInternalClientCA(ctx context.Context, cli client.Client, key client.ObjectKey, provider *infraApi.DatabaseProvider, trustEstablished bool) (*corev1.Secret, error) {
@@ -188,25 +276,29 @@ func newInternalClientCA(key client.ObjectKey, now time.Time) (*corev1.Secret, e
 		},
 		Type: corev1.SecretTypeTLS,
 		Data: map[string][]byte{
-			corev1.TLSCertKey:       pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate}),
+			corev1.TLSCertKey:       pem.EncodeToMemory(&pem.Block{Type: certPEMBlockType, Bytes: certificate}),
 			corev1.TLSPrivateKeyKey: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privateKey}),
 		},
 	}, nil
 }
 
-func validateInternalClientCA(secret *corev1.Secret, now time.Time) (time.Time, error) {
+func validateInternalClientCA(secret *corev1.Secret, now time.Time) (*x509.Certificate, error) {
 	pair, err := tls.X509KeyPair(secret.Data[corev1.TLSCertKey], secret.Data[corev1.TLSPrivateKeyKey])
 	if err != nil || len(pair.Certificate) != 1 {
-		return time.Time{}, errors.New("expected a single CA certificate and matching private key")
+		return nil, errors.New("expected a single CA certificate and matching private key")
 	}
 	root, err := x509.ParseCertificate(pair.Certificate[0])
 	if err != nil || !root.IsCA || root.KeyUsage&x509.KeyUsageCertSign == 0 || root.CheckSignatureFrom(root) != nil {
-		return time.Time{}, errors.New("expected a self-signed CA certificate with signing usage")
+		return nil, errors.New("expected a self-signed CA certificate with signing usage")
 	}
-	if now.Before(root.NotBefore) || !now.Before(root.NotAfter) {
-		return time.Time{}, errors.New("CA certificate is outside its validity period")
+	if !clientCAValidAt(root, now) {
+		return nil, errors.New("CA certificate is outside its validity period")
 	}
-	return root.NotAfter, nil
+	return root, nil
+}
+
+func clientCAValidAt(ca *x509.Certificate, now time.Time) bool {
+	return !now.Before(ca.NotBefore) && now.Before(ca.NotAfter)
 }
 
 func desiredClientCAIssuer(key client.ObjectKey, secretName string) *unstructured.Unstructured {
@@ -260,11 +352,11 @@ func (m *Controller) internalClientAuthReadinessAction(ctx context.Context, rr *
 	switch {
 	case !configured:
 		// Without cert-manager's API, only the already deployed configuration backs logins.
-		applied, _, err := loadAppliedClientAuth(ctx, rr.Client, provider, dbcontroller.OperatorNamespace(m.cfg))
+		var err error
+		state, _, err = loadAppliedClientAuth(ctx, rr.Client, provider, dbcontroller.OperatorNamespace(m.cfg))
 		if err != nil {
 			return err
 		}
-		state.config = applied
 	case state.blocker != "":
 		markClientCertificateIssuancePending(rr, state.blocker)
 	case !versionKnown:
@@ -273,7 +365,7 @@ func (m *Controller) internalClientAuthReadinessAction(ctx context.Context, rr *
 		rr.Conditions.MarkTrue(dbcontroller.ConditionClientCertificateIssuanceReady,
 			conditions.WithObservedGeneration(provider.Generation),
 			conditions.WithReason("ClientCertificateIssuerReady"),
-			conditions.WithMessagef("The client CA Issuer is ready. The client CA expires on %s", state.caExpiry.Format(time.DateOnly)))
+			conditions.WithMessagef("The client CA Issuer is ready. The client CA expires on %s", state.cas[0].NotAfter.Format(time.DateOnly)))
 	}
 	if state.config.ConfigHash == "" {
 		markClientAuthPending(rr, "PostgreSQL client logins require usable public client CA trust")
@@ -284,8 +376,21 @@ func (m *Controller) internalClientAuthReadinessAction(ctx context.Context, rr *
 	if err := rr.Client.Get(ctx, key, sts); client.IgnoreNotFound(err) != nil {
 		return fmt.Errorf("reading StatefulSet for Internal client authentication: %w", err)
 	}
-	if !clientAuthRolloutReady(sts, state.config.ConfigHash) || !dbcontroller.ProviderReachable(provider.GetConditions()) {
-		markClientAuthPending(rr, "Waiting for PostgreSQL to run the current client CA and login rules")
+	if !pginstance.ClientAuthRolloutReady(sts, state.config.ConfigHash) || !dbcontroller.ProviderReachable(provider.GetConditions()) {
+		const message = "Waiting for PostgreSQL to run the current client CA and login rules"
+		if state.caRevision != "" {
+			rr.Conditions.MarkFalse(dbcontroller.ConditionClientAuthReady,
+				conditions.WithObservedGeneration(provider.Generation),
+				conditions.WithReason(dbcontroller.ReasonClientCARolloutPending),
+				conditions.WithMessage(message))
+		} else {
+			markClientAuthPending(rr, message)
+		}
+		return nil
+	}
+	now := time.Now()
+	if !slices.ContainsFunc(state.cas, func(ca *x509.Certificate) bool { return clientCAValidAt(ca, now) }) {
+		markClientAuthPending(rr, "The deployed PostgreSQL client CA is outside its validity period")
 		return nil
 	}
 	if !versionKnown {
@@ -300,14 +405,6 @@ func (m *Controller) internalClientAuthReadinessAction(ctx context.Context, rr *
 		conditions.WithReason("ClientAuthConfigured"),
 		conditions.WithMessage("PostgreSQL is ready for client certificate logins"))
 	return nil
-}
-
-func clientAuthRolloutReady(sts *appsv1.StatefulSet, configHash string) bool {
-	return configHash != "" && sts.Spec.Template.Annotations[pginstance.ClientAuthConfigHashAnnotation] == configHash &&
-		sts.Status.ObservedGeneration >= sts.Generation && sts.Status.UpdateRevision != "" &&
-		sts.Status.CurrentRevision == sts.Status.UpdateRevision &&
-		sts.Status.UpdatedReplicas == pginstance.InternalPostgresReplicaCount &&
-		sts.Status.ReadyReplicas == pginstance.InternalPostgresReplicaCount
 }
 
 func markClientAuthPending(rr *odhtypes.ReconciliationRequest, message string) {

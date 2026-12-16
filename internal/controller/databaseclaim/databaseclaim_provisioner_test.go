@@ -854,7 +854,8 @@ func TestEnsure_ClientCertificateChecksPublishedPairWhenReplacementIsRejected(t 
 			claim := clientCertClaim()
 			role := dbcontroller.RoleNameForClientCertificate(claim.UID)
 			caCert, caKey := clientCA(t)
-			publishedCert, publishedKey := tlsPairSignedBy(t, role, caCert, caKey)
+			previousCA, previousKey := clientCA(t)
+			publishedCert, publishedKey := tlsPairSignedBy(t, role, previousCA, previousKey)
 			candidateCert, candidateKey := tlsPairSignedBy(t, role, caCert, caKey)
 			provider := internalClientAuthProvider()
 			issuer, _ := clientCAIssuerWithSecret(t, caCert)
@@ -866,7 +867,7 @@ func TestEnsure_ClientCertificateChecksPublishedPairWhenReplacementIsRejected(t 
 						*metav1.NewControllerRef(provider, infraApi.GroupVersion.WithKind("DatabaseProvider")),
 					},
 				},
-				Data: map[string]string{postgres.SecretKeyCA: string(caCert)},
+				Data: map[string]string{postgres.SecretKeyCA: string(caCert) + string(previousCA)},
 			}
 			publishedBlock, _ := pem.Decode(publishedCert)
 			candidateBlock, _ := pem.Decode(candidateCert)
