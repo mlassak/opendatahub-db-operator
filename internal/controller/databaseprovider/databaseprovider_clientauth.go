@@ -332,7 +332,9 @@ func (m *Controller) internalClientAuthReadinessAction(ctx context.Context, rr *
 		rr.Conditions.ClearCondition(dbcontroller.ConditionClientCertificateIssuanceReady)
 		return nil
 	}
-	version, versionKnown := rr.Extensions[internalServerVersionKey].(postgres.Version)
+	versionCheck, _ := rr.Extensions[internalServerVersionKey].(internalServerVersionCheck)
+	version := versionCheck.version
+	versionKnown := version.Major > 0
 	if versionKnown && version.Major < postgres.ClientCertificateGroupMinMajor {
 		unsupported := claimerrors.ClientCertificatePostgresVersionUnsupported{
 			Version: version.String(), Minimum: postgres.ClientCertificateGroupMinMajor,
@@ -348,6 +350,10 @@ func (m *Controller) internalClientAuthReadinessAction(ctx context.Context, rr *
 		}
 		return nil
 	}
+	versionMessage := clientAuthVersionPending
+	if versionCheck.readErr != nil {
+		versionMessage = versionCheck.readErr.Error()
+	}
 	state, configured := rr.Extensions[clientAuthStateKey].(internalClientAuthState)
 	switch {
 	case !configured:
@@ -360,7 +366,7 @@ func (m *Controller) internalClientAuthReadinessAction(ctx context.Context, rr *
 	case state.blocker != "":
 		markClientCertificateIssuancePending(rr, state.blocker)
 	case !versionKnown:
-		markClientCertificateIssuancePending(rr, clientAuthVersionPending)
+		markClientCertificateIssuancePending(rr, versionMessage)
 	default:
 		rr.Conditions.MarkTrue(dbcontroller.ConditionClientCertificateIssuanceReady,
 			conditions.WithObservedGeneration(provider.Generation),
@@ -397,7 +403,7 @@ func (m *Controller) internalClientAuthReadinessAction(ctx context.Context, rr *
 		rr.Conditions.MarkUnknown(dbcontroller.ConditionClientAuthReady,
 			conditions.WithObservedGeneration(provider.Generation),
 			conditions.WithReason(dbcontroller.ReasonClientCertificatePostgresVersionUnknown),
-			conditions.WithMessage(clientAuthVersionPending))
+			conditions.WithMessage(versionMessage))
 		return nil
 	}
 	rr.Conditions.MarkTrue(dbcontroller.ConditionClientAuthReady,

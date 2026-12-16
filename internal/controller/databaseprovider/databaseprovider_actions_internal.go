@@ -40,6 +40,11 @@ import (
 
 const internalServerVersionKey = "databaseprovider.internalServerVersion"
 
+type internalServerVersionCheck struct {
+	version postgres.Version
+	readErr error
+}
+
 func (m *Controller) reconcileInternalAction(
 	ctx context.Context,
 	rr *odhtypes.ReconciliationRequest,
@@ -242,7 +247,7 @@ func (m *Controller) internalReadinessAction(
 		return nil
 	}
 	cfg = m.cfg.WithPostgresTracing(cfg)
-	version, err := m.probeInternalAdminConnection(ctx, cfg)
+	versionCheck, err := m.probeInternalAdminConnection(ctx, cfg)
 	if err != nil {
 		markReachable(rr, obj, metav1.ConditionFalse,
 			conditions.WithReason("AdminConnectionFailed"),
@@ -252,13 +257,13 @@ func (m *Controller) internalReadinessAction(
 			))
 		return nil
 	}
-	if version.Major > 0 {
-		obj.Status.ServerVersion = version.String()
-		if rr.Extensions == nil {
-			rr.Extensions = make(map[string]any)
-		}
-		rr.Extensions[internalServerVersionKey] = version
+	if versionCheck.version.Major > 0 {
+		obj.Status.ServerVersion = versionCheck.version.String()
 	}
+	if rr.Extensions == nil {
+		rr.Extensions = make(map[string]any)
+	}
+	rr.Extensions[internalServerVersionKey] = versionCheck
 
 	markReachable(rr, obj, metav1.ConditionTrue,
 		conditions.WithReason(reasonInstanceRunning),
@@ -267,7 +272,7 @@ func (m *Controller) internalReadinessAction(
 	return nil
 }
 
-func (m *Controller) probeInternalAdminConnection(ctx context.Context, cfg postgres.Config) (postgres.Version, error) {
+func (m *Controller) probeInternalAdminConnection(ctx context.Context, cfg postgres.Config) (internalServerVersionCheck, error) {
 	factory := m.PostgresClientFactory
 	if factory == nil {
 		factory = postgres.DefaultClientFactory
@@ -276,15 +281,15 @@ func (m *Controller) probeInternalAdminConnection(ctx context.Context, cfg postg
 	defer cancel()
 	pgClient, err := factory(probeCtx, cfg)
 	if err != nil {
-		return postgres.Version{}, err
+		return internalServerVersionCheck{}, err
 	}
 	defer pgClient.Close()
 	if err := pgClient.Ping(probeCtx); err != nil {
-		return postgres.Version{}, err
+		return internalServerVersionCheck{}, err
 	}
 	version, err := postgres.ServerVersion(probeCtx, pgClient)
 	if err != nil {
 		log.FromContext(ctx).V(1).Info("Could not read Internal PostgreSQL server version", "error", err)
 	}
-	return version, nil
+	return internalServerVersionCheck{version: version, readErr: err}, nil
 }

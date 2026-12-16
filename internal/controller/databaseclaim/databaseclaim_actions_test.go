@@ -356,10 +356,7 @@ func TestProvisionAction_InternalClientCertificateWaitsForCurrentProviderReadine
 					Type:   "Reachable",
 					Status: metav1.ConditionTrue,
 				}, {
-					Type:    dbcontroller.ConditionClientAuthReady,
-					Status:  metav1.ConditionFalse,
-					Reason:  dbcontroller.ReasonClientCertificatePostgresVersionUnsupported,
-					Message: "PostgreSQL 16 or newer is required",
+					Type: dbcontroller.ConditionClientAuthReady,
 				}},
 			},
 		},
@@ -382,15 +379,21 @@ func TestProvisionAction_InternalClientCertificateWaitsForCurrentProviderReadine
 	for _, tc := range []struct {
 		name               string
 		observedGeneration int64
+		loginStatus        metav1.ConditionStatus
+		loginReason        string
 		wantReason         string
 	}{
-		{"stale readiness", 1, dbcontroller.ReasonClientAuthNotReady},
-		{"current server version is unsupported", 2, dbcontroller.ReasonClientCertificatePostgresVersionUnsupported},
+		{"stale readiness", 1, metav1.ConditionTrue, "ClientAuthConfigured", dbcontroller.ReasonClientAuthNotReady},
+		{"current server version is unsupported", 2, metav1.ConditionFalse,
+			dbcontroller.ReasonClientCertificatePostgresVersionUnsupported, dbcontroller.ReasonClientCertificatePostgresVersionUnsupported},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 			currentProvider := provider.DeepCopy()
-			currentProvider.Status.Conditions[1].ObservedGeneration = tc.observedGeneration
+			login := &currentProvider.Status.Conditions[1]
+			login.ObservedGeneration = tc.observedGeneration
+			login.Status = tc.loginStatus
+			login.Reason = tc.loginReason
 			currentClaim := claim.DeepCopy()
 			cli := fake.NewClientBuilder().WithScheme(claimTestScheme(t)).WithObjects(currentProvider, issuer, issuance, currentClaim).Build()
 			factoryCalls := 0

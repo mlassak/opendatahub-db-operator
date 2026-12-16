@@ -583,6 +583,20 @@ func TestClientCertificateClaim_InternalWaitsForClientAuthReadiness(t *testing.T
 
 	secretUID := secret.UID
 	wantData := secret.DeepCopy().Data
+	readyMessage := conditions.FindStatusCondition(got, dbcontroller.ConditionProvisioned).Message
+	checkPublishedCredentials := func(description string) {
+		g.Eventually(func(g Gomega) {
+			g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), got)).To(Succeed())
+			cond := conditions.FindStatusCondition(got, dbcontroller.ConditionProvisioned)
+			g.Expect(cond).NotTo(BeNil())
+			g.Expect(cond.Status).To(Equal(metav1.ConditionTrue), "%s", cond.Message)
+			g.Expect(cond.Message).To(ContainSubstring("still connect while issuance is blocked"))
+			g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), secret)).To(Succeed())
+			g.Expect(secret.UID).To(Equal(secretUID))
+			g.Expect(maps.EqualFunc(secret.Data, wantData, bytes.Equal)).
+				To(BeTrue(), "published credentials should be preserved")
+		}).Should(Succeed(), description)
+	}
 	setClientAuthStatus(
 		metav1.ConditionUnknown, dbcontroller.ReasonClientCertificatePostgresVersionUnknown, metav1.ConditionFalse,
 	)
@@ -592,16 +606,7 @@ func TestClientCertificateClaim_InternalWaitsForClientAuthReadiness(t *testing.T
 	}
 	g.Expect(cli.Create(ctx, newClaim)).To(Succeed())
 	newCertificateKey := client.ObjectKey{Namespace: operatorNS, Name: dbcontroller.ClientCertificateName(newClaim.UID)}
-	g.Eventually(func(g Gomega) {
-		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), got)).To(Succeed())
-		cond := conditions.FindStatusCondition(got, dbcontroller.ConditionProvisioned)
-		g.Expect(cond).NotTo(BeNil())
-		g.Expect(cond.Message).To(ContainSubstring("still connect while issuance is blocked"))
-		g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
-		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), secret)).To(Succeed())
-		g.Expect(secret.UID).To(Equal(secretUID))
-		g.Expect(maps.EqualFunc(secret.Data, wantData, bytes.Equal)).To(BeTrue(), "published credentials should be preserved")
-	}).Should(Succeed(), "the published credentials should be verified while the server version is unknown")
+	checkPublishedCredentials("the published credentials should be verified while the server version is unknown")
 	g.Eventually(func(g Gomega) {
 		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(newClaim), newClaim)).To(Succeed())
 		cond := conditions.FindStatusCondition(newClaim, dbcontroller.ConditionProvisioned)
@@ -617,6 +622,20 @@ func TestClientCertificateClaim_InternalWaitsForClientAuthReadiness(t *testing.T
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(uris).To(ContainElement("urn:opendatahub:client-ca:" + caRevision))
 	}).Should(Succeed(), "new issuance should resume after the provider verifies the server version")
+	g.Eventually(func(g Gomega) {
+		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), got)).To(Succeed())
+		cond := conditions.FindStatusCondition(got, dbcontroller.ConditionProvisioned)
+		g.Expect(cond).NotTo(BeNil())
+		g.Expect(cond.Status).To(Equal(metav1.ConditionTrue), "%s", cond.Message)
+		g.Expect(cond.Message).To(Equal(readyMessage))
+	}).Should(Succeed(), "the existing claim should finish provisioning after the version check")
+
+	g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(dbProvider), dbProvider)).To(Succeed())
+	previousProvider := dbProvider.DeepCopy()
+	dbProvider.Spec.Internal.Storage.Size = resource.MustParse("2Gi")
+	g.Expect(cli.Patch(ctx, dbProvider, client.MergeFrom(previousProvider))).To(Succeed())
+	g.Expect(dbProvider.Generation).To(BeNumerically(">", previousProvider.Generation))
+	checkPublishedCredentials("the published credentials should be verified while provider readiness is stale")
 
 	rotatedCA := clientCertForRole(t, "rotated-server-ca")
 	adminSecret.Data[postgres.SecretKeyCA] = rotatedCA

@@ -677,7 +677,7 @@ func TestAddInternalResourcesRendersStatefulSetWhenClientCAIsUnavailable(t *test
 				}
 				g.Expect(cli.Create(ctx, sts)).To(Succeed())
 				rr.Conditions.MarkTrue(ConditionReachable)
-				rr.Extensions[internalServerVersionKey] = postgres.Version{Major: 16}
+				rr.Extensions[internalServerVersionKey] = internalServerVersionCheck{version: postgres.Version{Major: 16}}
 			}
 			g.Expect(controller.internalClientAuthReadinessAction(ctx, rr)).To(Succeed())
 			issuance := conditions.FindStatusCondition(provider, dbcontroller.ConditionClientCertificateIssuanceReady)
@@ -1062,7 +1062,7 @@ func TestInternalClientAuthReadinessWithoutCertManager(t *testing.T) {
 			g.Expect(m.reconcileInternalAction(t.Context(), rr)).To(Succeed())
 			g.Expect(rr.Resources).To(BeEmpty())
 			rr.Conditions.MarkTrue(ConditionReachable)
-			rr.Extensions = map[string]any{internalServerVersionKey: postgres.Version{Major: 16}}
+			rr.Extensions = map[string]any{internalServerVersionKey: internalServerVersionCheck{version: postgres.Version{Major: 16}}}
 			g.Expect(m.internalClientAuthReadinessAction(t.Context(), rr)).To(Succeed())
 
 			login := conditions.FindStatusCondition(provider, dbcontroller.ConditionClientAuthReady)
@@ -1080,13 +1080,14 @@ func TestInternalClientAuthReadinessWithoutCertManager(t *testing.T) {
 
 func TestInternalClientAuthReadinessWhenVersionQueryFails(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		rolledOut  bool
-		wantStatus metav1.ConditionStatus
-		wantReason string
+		name             string
+		rolledOut        bool
+		wantStatus       metav1.ConditionStatus
+		wantReason       string
+		wantLoginMessage string
 	}{
-		{"deployed login rules", true, metav1.ConditionUnknown, dbcontroller.ReasonClientCertificatePostgresVersionUnknown},
-		{"login rules rollout pending", false, metav1.ConditionFalse, dbcontroller.ReasonClientAuthNotReady},
+		{"deployed login rules", true, metav1.ConditionUnknown, dbcontroller.ReasonClientCertificatePostgresVersionUnknown, context.DeadlineExceeded.Error()},
+		{"login rules rollout pending", false, metav1.ConditionFalse, dbcontroller.ReasonClientAuthNotReady, "Waiting for PostgreSQL to run"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
@@ -1122,18 +1123,20 @@ func TestInternalClientAuthReadinessWhenVersionQueryFails(t *testing.T) {
 				cas:    []*x509.Certificate{{NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour)}},
 			}}
 			g.Expect(m.internalReadinessAction(t.Context(), rr)).To(Succeed())
-			g.Expect(conditions.IsStatusConditionTrue(provider, ConditionReachable)).To(BeTrue())
 			g.Expect(m.internalClientAuthReadinessAction(t.Context(), rr)).To(Succeed())
+			g.Expect(conditions.IsStatusConditionTrue(provider, ConditionReachable)).To(BeTrue())
 
 			login := conditions.FindStatusCondition(provider, dbcontroller.ConditionClientAuthReady)
 			g.Expect(login).NotTo(BeNil())
 			g.Expect(login.Status).To(Equal(tc.wantStatus))
 			g.Expect(login.Reason).To(Equal(tc.wantReason))
 			g.Expect(login.ObservedGeneration).To(Equal(provider.Generation))
+			g.Expect(login.Message).To(ContainSubstring(tc.wantLoginMessage))
 			issuance := conditions.FindStatusCondition(provider, dbcontroller.ConditionClientCertificateIssuanceReady)
 			g.Expect(issuance).NotTo(BeNil())
 			g.Expect(issuance.Status).To(Equal(metav1.ConditionFalse))
 			g.Expect(issuance.Message).To(ContainSubstring("PostgreSQL server version"))
+			g.Expect(issuance.Message).To(ContainSubstring(context.DeadlineExceeded.Error()))
 		})
 	}
 }

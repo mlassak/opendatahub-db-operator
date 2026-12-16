@@ -210,9 +210,11 @@ func (m *Controller) requireClientCertificateProvider(
 		if _, err := dbcontroller.ResolveClientCertificateIssuer(provider, dbcontroller.OperatorNamespace(m.cfg)); err != nil {
 			return m.stopClientCertificate(rr, err)
 		}
-		if reason, message := providerConditionBlocker(provider, dbcontroller.ConditionClientAuthReady,
+		if reason, message, stale := providerConditionBlocker(provider, dbcontroller.ConditionClientAuthReady,
 			fmt.Sprintf("Waiting for DatabaseProvider %q to configure PostgreSQL certificate logins", provider.Name)); message != "" {
-			if reason == dbcontroller.ReasonClientCertificatePostgresVersionUnknown || reason == dbcontroller.ReasonClientCARolloutPending {
+			publishedWithStaleStatus := stale && claim.Status.Connection.SecretRef.Name != ""
+			if publishedWithStaleStatus || reason == dbcontroller.ReasonClientCertificatePostgresVersionUnknown ||
+				reason == dbcontroller.ReasonClientCARolloutPending {
 				return m.keepPublishedClientCertificate(ctx, rr, claim, provider, message)
 			}
 			if reason != dbcontroller.ReasonClientCertificatePostgresVersionUnsupported {
@@ -220,7 +222,7 @@ func (m *Controller) requireClientCertificateProvider(
 			}
 			return m.stopClientCertificateOutcome(rr, errors.New(message), reason, false, false)
 		}
-		if _, message := providerConditionBlocker(provider, dbcontroller.ConditionClientCertificateIssuanceReady,
+		if _, message, _ := providerConditionBlocker(provider, dbcontroller.ConditionClientCertificateIssuanceReady,
 			fmt.Sprintf("Waiting for DatabaseProvider %q to issue client certificates", provider.Name)); message != "" {
 			return m.keepPublishedClientCertificate(ctx, rr, claim, provider, message)
 		}
@@ -234,18 +236,21 @@ func (m *Controller) requireClientCertificateProvider(
 	return nil
 }
 
-func providerConditionBlocker(provider *infraApi.DatabaseProvider, conditionType, pendingMessage string) (reason, message string) {
+func providerConditionBlocker(provider *infraApi.DatabaseProvider, conditionType, pendingMessage string) (reason, message string, stale bool) {
 	condition := conditions.FindStatusCondition(provider, conditionType)
-	if condition == nil || condition.ObservedGeneration != provider.Generation {
-		return "", pendingMessage
+	if condition == nil {
+		return "", pendingMessage, false
+	}
+	if condition.ObservedGeneration != provider.Generation {
+		return "", pendingMessage, true
 	}
 	if condition.Status == metav1.ConditionTrue {
-		return "", ""
+		return "", "", false
 	}
 	if condition.Message != "" {
-		return condition.Reason, condition.Message
+		return condition.Reason, condition.Message, false
 	}
-	return condition.Reason, pendingMessage
+	return condition.Reason, pendingMessage, false
 }
 
 func (m *Controller) keepPublishedClientCertificate(
